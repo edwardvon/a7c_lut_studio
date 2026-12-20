@@ -1,0 +1,199 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, "Courier New", monospace;
+
+  --color-bg: #0b0d11;
+  --color-panel: #11141a;
+  --color-panel2: #171b23;
+  --color-panel3: #1d222c;
+  --color-line: #242a35;
+  --color-line2: #313a49;
+  --color-ink: #e8ebf1;
+  --color-dim: #9099aa;
+  --color-faint: #5f6878;
+  --color-accent: #f0a35e;
+  --color-accent2: #ffbe7d;
+  --color-good: #4fb286;
+  --color-warn: #e6b450;
+  --color-bad: #e0685f;
+  --color-info: #6aa6f0;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    @apply bg-bg text-ink font-sans antialiased;
+    font-size: 14px;
+    overflow: hidden;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #2c3442 transparent;
+  }
+
+  *::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background: #2c3442;
+    border-radius: 999px;
+    border: 2px solid transparent;
+    background-clip: content-box;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background: #3a4456;
+    background-clip: content-box;
+    border: 2px solid transparent;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  button {
+    cursor: pointer;
+  }
+
+  button:disabled {
+    cursor: not-allowed;
+  }
+
+  input,
+  select {
+    outline: none;
+  }
+
+  ::selection {
+    background: rgba(240, 163, 94, 0.3);
+  }
+}
+
+@layer components {
+  .panel {
+    @apply rounded-xl border border-line bg-panel;
+  }
+
+  .panel-raised {
+    @apply rounded-xl border border-line bg-panel2;
+  }
+
+  .btn {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-lg border border-line2 bg-panel2 px-3 py-1.5 text-[13px] font-medium text-ink transition-colors hover:border-line2 hover:bg-panel3 disabled:cursor-not-allowed disabled:opacity-45;
+  }
+
+  .btn-primary {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-lg border border-accent/70 bg-accent px-3.5 py-1.5 text-[13px] font-semibold text-[#1a1208] transition-colors hover:bg-accent2 disabled:cursor-not-allowed disabled:opacity-45;
+  }
+
+  .btn-ghost {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[13px] text-dim transition-colors hover:bg-panel2 hover:text-ink disabled:cursor-not-allowed disabled:opacity-40;
+  }
+
+  .btn-danger {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-lg border border-bad/40 bg-bad/10 px-3 py-1.5 text-[13px] font-medium text-bad transition-colors hover:bg-bad/20 disabled:cursor-not-allowed disabled:opacity-45;
+  }
+
+  .field {
+    @apply w-full rounded-lg border border-line bg-bg/60 px-3 py-2 text-[13px] text-ink placeholder:text-faint transition-colors focus:border-accent/60 focus:ring-2 focus:ring-accent/15;
+  }
+
+  .chip {
+    @apply inline-flex items-center gap-1 rounded-md border border-line2 bg-panel2 px-2 py-0.5 text-[12px] text-dim;
+  }
+
+  .mono {
+    @apply font-mono text-[12px] tracking-tight;
+  }
+}
+
+/* 色调滑杆 */
+input[type="range"].tone {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: linear-gradient(to right, #2a3140 var(--fill, 50%), #232a36 var(--fill, 50%));
+  outline: none;
+}
+
+input[type="range"].tone::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: #f0a35e;
+  border: 2px solid #1a1208;
+  box-shadow: 0 0 0 1px rgba(240, 163, 94, 0.4);
+  cursor: pointer;
+  transition: transform 0.12s ease;
+}
+
+input[type="range"].tone::-webkit-slider-thumb:hover {
+  transform: scale(1.12);
+}
+
+input[type="range"].tone::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: #f0a35e;
+  border: 2px solid #1a1208;
+  cursor: pointer;
+}
+
+input[type="range"].tone:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+/* 移动端：避免 iOS 聚焦输入框时自动放大页面 */
+@media (max-width: 640px) and (pointer: coarse) {
+  input:not([type="range"]):not([type="file"]):not([type="checkbox"]),
+  select,
+  textarea {
+    font-size: 16px;
+  }
+}
+
+/* 动画 */
+@keyframes fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes pop-in {
+  from { opacity: 0; transform: translateY(6px) scale(0.985); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@keyframes slide-in-right {
+  from { opacity: 0; transform: translateX(14px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
+.anim-fade { animation: fade-in 0.16s ease-out both; }
+.anim-pop { animation: pop-in 0.18s ease-out both; }
+.anim-slide { animation: slide-in-right 0.2s ease-out both; }
+
+.bg-checker {
+  background-image:
+    linear-gradient(45deg, rgba(255, 255, 255, 0.025) 25%, transparent 25%),
+    linear-gradient(-45deg, rgba(255, 255, 255, 0.025) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, rgba(255, 255, 255, 0.025) 75%),
+    linear-gradient(-45deg, transparent 75%, rgba(255, 255, 255, 0.025) 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0px;
+}

@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# 运行时数据（本地包库、临时文件）
+data/*.db
+data/*.db-journal
+data/*.db-wal
+data/*.db-shm
+tmp/
+
+# 内置预览图预处理缓存（可由 backend/preprocess_builtin.py 重新生成）
+assets/previews/
+
+# 前端
+frontend/node_modules/
+static/
+frontend/dist/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

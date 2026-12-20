@@ -1,0 +1,180 @@
+# A7C LUT Studio
+
+**面向 Sony A7C（ILCE-7C）的本地 LUT 工作台** —— 把 Look 套到你的照片上即时对比，管理本地包库，按槽位顺序组包，并直接推送到相机 SD 卡。
+
+全部运行在本机：Python 服务 + 浏览器，不依赖云端、不登录账号；只有你明确点击「上传 / 推送 / 删除」时才会写入相机。
+
+`Python 3.10+` · `React 19` · `Vite 6` · `Tailwind CSS v4` · `SQLite` · `本地优先`
+
+![预览工作台](docs/screenshots/preview.png)
+
+---
+
+## 为什么用它
+
+- **所见即所得**：同一张照片最多并排对比 6 个 Look，原图与渲染图放在同一张卡片里等高排布，差异图一键展开。
+- **贴近机身的输入域**：ARW 走 `rawpy + sony-look-bridge` 的相机线性域解码；JPG / PNG 走 inverse-ST 近似入口，不用凭感觉猜颜色。
+- **手动渲染，结果可控**：调整参数或增删 Look 不会偷偷刷新，点「渲染预览」才真正执行一次渲染，避免连续任务堆积。
+- **内置 5 张样张**：横竖构图 RAW 全部提前解码并缓存，进入页面秒开，切到任意内置图立即显示。
+- **从预览到出片一条链**：在素材库挑 Look → 组包生成 ZVLOOK01 v2 → 下载或直接推送相机，全程在同一个窗口完成。
+
+---
+
+## 四个工作区
+
+### 预览工作台 · 把 Look 套到你的照片上
+
+![预览工作台](docs/screenshots/preview.png)
+
+- 支持上传 **JPG / PNG / ARW**，或从「内置图」里切换预置样张，也可一键「恢复默认图」。
+- 可搜索、多选 Look（最多 6 个），已选 Look 以标签形式展示，可随时移除或清空。
+- 右侧调整面板：强度、反差、高光、阴影、饱和、褪色；未调整项显示「自动」，跟随各 Look 自带默认值，拖动后作为统一参数覆盖全部对比项。
+- 差异图默认隐藏；「专注模式」可折叠右侧面板，把空间留给画面。
+- 点击任意画面进入灯箱，用 `←` `→` 切换原图、各 Look 渲染图与差异图。
+- 选图、选 Look、改参数后仅提示「有未应用的更改」，点击「渲染预览」才执行渲染。
+
+### 相机 · 7790 端口管理 SD 卡上的包
+
+![相机](docs/screenshots/camera.png)
+
+- 输入 IP / 端口 / 网页口令连接相机；口令在相机屏「LUT 管理 → 网页」页面查看，连接信息保存在本机浏览器。
+- 状态卡片：连接地址与目录、SD 卡挂载状态、当前使用的包、相机端网页资源是否完整。
+- 上传 `.bin` 包（≤ 64 KB）：可拖入/选择本机文件，也可「从素材库选择」已有包直接上传（无需先下载到本地）；实时进度条，同名包先弹确认再覆盖。
+- SD 包列表：有效 / 无效 / 旧版 / 当前使用一目了然；支持详情弹窗（逐个 Look 查看默认参数、网格、coef24、v2 标记）与删除确认（当前包删除会提示回落规则）。
+- 预览与素材库操作完全不接触相机；只有本页的上传、删除以及组包页的「推送到相机」会写入相机。
+
+### 素材库 · 本地 SQLite 包库
+
+![素材库](docs/screenshots/library.png)
+
+- 拖入或选择多个 `.bin` 批量导入，按 MD5 自动去重；包列表支持按名称、摘要、来源搜索。
+- 包详情展示版本、来源（导入 / 组包生成）、大小、digest、MD5、入库时间，支持下载 `.bin` 与删除。
+- 包内 Look 表格支持按名称 / ID / 短码搜索，展示短码、默认调整参数、v2 / 网格特性。
+- 每个 Look 可一键「预览」跳转到预览工作台，或「加入组包」；也支持整包「全部加入组包」。
+
+### 组包 · 生成可直接加载的 v2 包
+
+![组包](docs/screenshots/build.png)
+
+- 左侧从素材库挑选 1–18 个 Look，可按来源包筛选、按名称 / ID / 短码搜索。
+- 右侧已选清单支持拖拽或上下按钮调整顺序，槽位顺序即相机内顺序；容量条实时显示 `n / 18`。
+- 输出包名校验与相机规则一致（1–56 位，仅字母、数字、点、下划线、连字符）。
+- 生成统一输出 ZVLOOK01 **v2** 包并自动存入素材库，展示版本、Look 数、大小、digest、MD5 与槽位清单。
+- 结果支持下载 `.bin`，或直接「推送到相机」（带进度与同名覆盖确认）。
+
+---
+
+## 快速开始
+
+环境要求：Python 3.10+、Node.js 20+（仅重新构建前端时需要）。
+
+| 依赖清单 | 内容 | 用途 |
+|---|---|---|
+| `requirements.txt` | numpy、Pillow | 后端核心运行时（JPG/PNG 渲染、预览、素材库、组包、相机管理） |
+| `requirements-arw.txt` | rawpy、tifffile、scipy（含核心依赖） | 可选：ARW 解码与内置 RAW 预处理 |
+| `frontend/package.json` + `package-lock.json` | React 19、React Router 7、Vite 6、Tailwind CSS v4 | 前端构建（`npm ci` 可按锁文件复现版本） |
+
+```powershell
+# 在项目根目录执行
+python -m pip install -r requirements.txt
+# 需要 ARW 支持时再安装可选依赖：
+# python -m pip install -r requirements-arw.txt
+
+# 首次启动或修改前端后构建（产出 static/）
+cd frontend
+npm ci
+npm run build
+cd ..
+
+# 启动本地服务
+python backend/server.py --host 127.0.0.1 --port 8765
+# 浏览器打开 http://127.0.0.1:8765/
+```
+
+也可以直接运行 `.\start.ps1`：缺少 `static/` 时会自动安装依赖并构建前端。
+
+**局域网预览**：把监听地址改为 `--host 0.0.0.0`，同一 Wi-Fi 下的手机 / 平板访问 `http://<本机局域网IP>:8765/`；若系统防火墙拦截，需要放行对应 TCP 端口。前端已适配移动端（抽屉导航、卡片列表、自适应工具栏）。
+
+**前端热更新开发**：先启动后端（8765），再在 `frontend/` 执行 `npm run dev`，访问 `http://127.0.0.1:5173/`（`/api` 已代理到后端）。
+
+---
+
+## 渲染与输入域
+
+| 输入 | 处理方式 |
+|---|---|
+| ARW | `arw_worker.py` 用带 `rawpy` 的解释器调用 `sony-look-bridge` 的 `front_end_sony`，得到相机线性 `raw / 16383`，并按 LibRaw 方向标记旋转；直接进入模型，与训练 / 相机实现同域 |
+| JPG / PNG | 按 `invert_st_to_base_linear` 反推相机 Standard 渲染前的线性域（原厂 gamma96 + ST 矩阵逆），属近似入口（高光已裁切） |
+
+之后统一走：`matrix/1024` → `gamma96`（与 STOCK_GAMMA 按强度混合，再叠加 contrast / highlights / shadows / fade 的 tone10）→ 8 项 coef 色度 → 405 网格（5×9×9 非线性色度压扩）。单次多 Look 渲染在服务端串行执行，避免并发渲染峰值占用过高。
+
+**ARW 解码环境（可选）**：ARW 预览需要一个带 `rawpy` 的 Python 环境及 Look 桥接库，依赖见 `requirements-arw.txt`：
+
+```powershell
+python -m pip install -r requirements-arw.txt
+```
+
+解释器优先读取环境变量 `LUT_STUDIO_PYTHON`，其次尝试项目同级的 Python 虚拟环境目录，最后回退当前解释器；解码脚本默认从同级的训练管线目录加载 `edit_truth.py`，可用环境变量 `A7C_CUSTOM_LUT_DIR` 指向其它位置。环境缺失时仅 ARW 相关功能不可用，JPG / PNG、素材库、组包与相机管理不受影响。
+
+---
+
+## 内置预览图
+
+- `assets/*.arw` 为内置预览图，默认图为 `iso100.arw`，其余按文件名排序；预览页工具栏「内置图」可切换（带缩略图与分辨率），「恢复默认图」一键切回默认项。竖构图 RAW 会按正确方向显示。
+- 预处理产物统一放在 `assets/previews/`：
+  - `<id>_preview.png`：解码后的原图预览
+  - `<id>_preview.json`：尺寸 / 域元数据
+  - `<id>_raw_linear.npz`：线性域数组缓存，渲染 Look 时直接复用，不再重复解码 ARW
+- 服务启动时会自动为缺失或已更新的 RAW 生成预处理；也可手动执行 `python backend/preprocess_builtin.py [--force]`。
+- 环境变量 `LUT_STUDIO_BUILTIN_DIR` 可替换内置图目录。
+
+---
+
+## 目录结构
+
+```
+a7c_lut_studio/
+├─ backend/                Python 本地服务
+│  ├─ server.py            HTTP 服务 + 静态资源 + SPA 回退（默认 127.0.0.1:8765）
+│  ├─ store.py             SQLite 包库（packs / looks）
+│  ├─ bundle.py            ZVLOOK01 v1/v2 解析、校验、打包
+│  ├─ look_schema.py       recipe schema 校验与二进制打包
+│  ├─ grid_perm.py         405 网格置换表
+│  ├─ render.py            Look 渲染管线（inverse-ST / camera-linear / 缓存复用）
+│  ├─ arw_worker.py        ARW 解码子进程（rawpy + sony-look-bridge）
+│  └─ preprocess_builtin.py 内置 RAW 批量预处理脚本
+├─ frontend/               React + Vite + Tailwind CSS v4 源码
+├─ static/                 前端构建产物（npm run build 输出，不入库）
+├─ assets/                 内置预览 RAW（*.arw）与 previews/ 预处理缓存
+├─ data/lut_library.db     本地包库（用户数据，不入库）
+├─ docs/screenshots/       界面截图（本说明文档使用）
+├─ samples/                单测用样例包 sample18.bin
+├─ tests/                  离线单元测试
+├─ tmp/                    运行时临时文件（不入库）
+└─ start.ps1               Windows 一键启动脚本
+```
+
+---
+
+## 配置与数据
+
+- 服务参数：`--host`（默认 `127.0.0.1`）、`--port`（默认 `8765`）、`--db`（默认 `data/lut_library.db`）。
+- 浏览器 localStorage：
+  - 相机连接信息：`lutpc.cam.ip` / `lutpc.cam.port` / `lutpc.cam.token`
+  - 组包清单：`lutstudio.build.cart`
+  - 侧边栏收起状态：`lutstudio.sidebar.collapsed`
+- 相机写操作只在界面明确确认后发生；服务本身没有登录鉴权，监听 `0.0.0.0` 时请只在可信网络使用。
+
+## 测试
+
+```powershell
+python -m unittest tests.test_platform -v
+```
+
+覆盖包解析 / 短码 / v1 升 v2、SQLite 入库与删除、组包、JPG 渲染与 inverse-ST 还原、多 Look 渲染、HTTP 路由（含 SPA 回退、导入、组包、预览、下载）。测试使用 `tmp/` 下的临时数据库并在结束时清理，不会读写 `data/lut_library.db`。
+
+---
+
+## 说明
+
+本项目是一个独立拆分出来的本地工具项目，后端仅依赖 Python 标准库 + numpy / Pillow，包格式与渲染数学与上游训练管线保持一致；`assets/`、`data/`、`static/` 等本地数据不随仓库发布。

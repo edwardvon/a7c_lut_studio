@@ -1,0 +1,17 @@
+# A7C LUT Studio 可选依赖：ARW 预览（rawpy 解码 + Look 桥接库）
+#
+# 用法：
+#   python -m pip install -r requirements-arw.txt
+#
+# 说明：
+# - 仅 JPG/PNG 预览、素材库、组包、相机管理不需要本文件。
+# - 若把 ARW 依赖装在独立虚拟环境而不是后端主环境，可设置环境变量
+#   LUT_STUDIO_PYTHON 指向该环境的 python 解释器。
+# - 另需可导入的训练管线源码（edit_truth.py 与同级的 sony-look-bridge），
+#   默认从项目同级的训练目录加载，可用环境变量 A7C_CUSTOM_LUT_DIR 覆盖；
+#   详见 README「渲染与输入域」。
+# 实测版本：rawpy 0.27.1 / tifffile 2025.5.10 / scipy 1.15.3
+-r requirements.txt
+rawpy>=0.19
+tifffile>=2023.7.10
+scipy>=1.10

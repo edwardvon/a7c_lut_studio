@@ -1,0 +1,6 @@
+# A7C LUT Studio 后端运行时依赖（Python 3.10+）
+# HTTP 服务、SQLite 与 ZVLOOK01 二进制解析均使用标准库；
+# 渲染（JPG/PNG/ARW 线性域管线）仅依赖以下两项。
+# 实测版本：Python 3.10.11 / numpy 2.2.6 / Pillow 12.3.0
+numpy>=1.24,<3
+Pillow>=10.0,<13
