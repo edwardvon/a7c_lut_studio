@@ -1,13 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   apiFetch,
+  studioApproveDraft,
+  studioCancelTraining,
   studioConfig,
   studioDeleteDraft,
+  studioDeleteFrame,
+  studioDraftJob,
+  studioDraftResult,
   studioGetDraft,
   studioImportFile,
+  studioImportFrame,
   studioListDrafts,
   studioPatchDraft,
   studioPreviewDraft,
+  studioStartTraining,
 } from '../api.js'
 import { useConfirm } from '../context/ConfirmContext.jsx'
 import { useToast } from '../context/ToastContext.jsx'
@@ -26,8 +33,10 @@ import PreAdjustPanel from '../components/PreAdjustPanel.jsx'
 import SplitCompare from '../components/SplitCompare.jsx'
 import {
   IconAlert,
+  IconCheck,
   IconChevronLeft,
   IconCircleCheck,
+  IconDownload,
   IconImage,
   IconInfo,
   IconRefresh,
@@ -48,13 +57,38 @@ const STATUS_META = {
   failed: { label: '失败', tone: 'bad' },
 }
 const STUDIO_STEPS = ['导入校验', '预览微调', '训练拟合', '对比验收', '入库']
-const MAX_ACTIVE_STEP = 2
 const VIEW_MODES = [
   { key: 'before', label: '原片' },
   { key: 'split', label: '分屏对比' },
   { key: 'after', label: '效果' },
   { key: 'diff', label: '差异 ×4' },
 ]
+const RESULT_VIEWS = [
+  { key: 'before', label: '原片' },
+  { key: 'split', label: '分屏对比' },
+  { key: 'target', label: '目标参考' },
+  { key: 'fitted', label: '机内模拟' },
+  { key: 'diff', label: '差异 ×4' },
+]
+const SPLIT_LABELS = { all: '全部', train: '训练集', dev: '调参集', test: '测试集' }
+
+function suggestPackName(meta) {
+  const clean = (text) => Array.from(String(text || ''))
+    .map((ch) => (/[A-Za-z0-9._-]/.test(ch) ? ch : '_'))
+    .join('')
+    .replace(/^[._-]+|[._-]+$/g, '')
+    .slice(0, 56)
+  const fromName = clean(meta?.look_name)
+  if (fromName && /[A-Za-z0-9]/.test(fromName)) return fromName
+  const fromId = clean(meta?.look_id)
+  if (fromId && /[A-Za-z0-9]/.test(fromId)) return fromId
+  return 'studio_look'
+}
+
+function fmtNum(value, digits = 2) {
+  if (value === null || value === undefined || Number.isNaN(Number(value))) return '—'
+  return Number(value).toFixed(digits)
+}
 
 function utf8Bytes(text) {
   return new TextEncoder().encode(text || '').length
@@ -193,31 +227,44 @@ function SummaryRows({ report }) {
 
 function draftSummaryLine(d) {
   const s = d.summary || {}
+  let base = d.filename || ''
   if (d.format === 'cube') {
     const title = s.title ? `${s.title} · ` : ''
-    return `${title}${s.size || '?'}³ · ${s.entries || 0} 条`
+    base = `${title}${s.size || '?'}³ · ${s.entries || 0} 条`
+  } else if (d.format === 'dcp') {
+    base = `${s.profile_name || 'DCP'} · ${(s.stages || []).join(' / ') || '便携 look'}`
   }
-  if (d.format === 'dcp') {
-    return `${s.profile_name || 'DCP'} · ${(s.stages || []).join(' / ') || '便携 look'}`
+  const r = d.result
+  if (r) {
+    const parts = [r.mode_label || r.mode]
+    if (r.de00_mean !== null && r.de00_mean !== undefined) parts.push(`ΔE00 ${fmtNum(r.de00_mean)}`)
+    if (r.replay_passed === false) parts.push('重放异常')
+    if (r.pack_name) parts.push(`已入库 ${r.pack_name}`)
+    return `${base} · ${parts.filter(Boolean).join(' · ')}`
   }
-  return d.filename || ''
+  return base
 }
 
-function StudioSteps({ step, onJump }) {
+function StudioSteps({ step, maxStep, onJump }) {
   return (
     <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
       {STUDIO_STEPS.map((label, idx) => {
         const n = idx + 1
         const active = n === step
         const done = n < step
-        const clickable = n <= MAX_ACTIVE_STEP && onJump
-        const locked = n > MAX_ACTIVE_STEP
+        const clickable = n <= maxStep && onJump
+        const locked = n > maxStep
+        const lockedHint = n === 4
+          ? '完成训练后可查看对比验收'
+          : n === 5
+            ? '在对比验收页点击「满意，入库」'
+            : '后续里程碑'
         return (
           <div key={label} className="flex shrink-0 items-center gap-1">
             <button
               type="button"
               disabled={!clickable}
-              title={locked ? `${label}将在后续里程碑接入` : `切换到「${label}」`}
+              title={locked ? lockedHint : `切换到「${label}」`}
               onClick={() => clickable && onJump(n)}
               className={cn(
                 'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors',
@@ -237,7 +284,7 @@ function StudioSteps({ step, onJump }) {
                 {done ? '✓' : n}
               </span>
               {label}
-              {locked ? <span className="text-[9px] opacity-70">后续</span> : null}
+              {locked ? <span className="text-[9px] opacity-70">{n === 4 ? '待验收' : '入库'}</span> : null}
             </button>
             {idx < STUDIO_STEPS.length - 1 ? <span className="h-px w-2.5 bg-line2" /> : null}
           </div>
@@ -260,6 +307,7 @@ export default function StudioPage() {
   const [draftLoading, setDraftLoading] = useState(false)
   const [step, setStep] = useState(1)
   const [importing, setImporting] = useState(false)
+  const [frameImporting, setFrameImporting] = useState(false)
   const [importError, setImportError] = useState('')
   const [invalidReport, setInvalidReport] = useState(null)
   const [invalidName, setInvalidName] = useState('')
@@ -274,7 +322,21 @@ export default function StudioPage() {
   const [viewMode, setViewMode] = useState('split')
   const [previewNonce, setPreviewNonce] = useState(0)
 
+  // 训练拟合 / 对比验收 / 入库状态
+  const [trainMode, setTrainMode] = useState('precise')
+  const [selectedFrameIds, setSelectedFrameIds] = useState(null)
+  const [job, setJob] = useState(null)
+  const [result, setResult] = useState(null)
+  const [resultLoading, setResultLoading] = useState(false)
+  const [resultView, setResultView] = useState('split')
+  const [resultFrameKey, setResultFrameKey] = useState(null)
+  const [trainError, setTrainError] = useState('')
+  const [starting, setStarting] = useState(false)
+  const [approving, setApproving] = useState(false)
+  const [packName, setPackName] = useState('')
+
   const fileRef = useRef(null)
+  const frameFileRef = useRef(null)
   const timerRef = useRef(null)
   const pendingRef = useRef(null)
   const savingRef = useRef(false)
@@ -306,6 +368,8 @@ export default function StudioPage() {
     if (!d) return
     const source = d.source || {}
     const report = d.report || {}
+    const r = d.result || null
+    const t = d.training || null
     const summary = {
       id: d.id,
       status: d.status,
@@ -320,6 +384,23 @@ export default function StudioPage() {
       valid: Boolean(report.valid),
       summary: report.summary || {},
       warning_count: (report.warnings || []).length,
+      result: r ? {
+        mode: r.mode,
+        mode_label: r.mode_label,
+        de00_mean: r.de00_mean ?? r.metrics?.all?.de00_mean,
+        de00_p95: r.de00_p95 ?? r.metrics?.all?.de00_p95,
+        replay_passed: r.replay_passed ?? r.replay?.passed,
+        trained_at: r.trained_at,
+        pack_id: r.pack?.id ?? r.pack_id,
+        pack_name: r.pack_name ?? r.pack?.name,
+      } : null,
+      training: t ? {
+        mode: t.mode,
+        status: t.status,
+        stage: t.stage,
+        progress: t.progress,
+        error: t.error,
+      } : null,
     }
     setDrafts((prev) => {
       const next = prev.some((x) => x.id === d.id)
@@ -430,7 +511,9 @@ export default function StudioPage() {
     setPreviewError('')
     try {
       const res = await studioPreviewDraft(params.draftId, {
-        image: { kind: 'builtin', id: params.builtinId },
+        image: params.builtinId.startsWith('custom:')
+          ? { kind: 'custom', id: params.builtinId }
+          : { kind: 'builtin', id: params.builtinId },
         pre_adjust: params.preAdjust,
       })
       if (seq === previewReqRef.current.seq) {
@@ -545,9 +628,37 @@ export default function StudioPage() {
     setViewMode('split')
   }
 
+  const resetTrainState = () => {
+    setJob(null)
+    setResult(null)
+    setResultFrameKey(null)
+    setResultView('split')
+    setTrainError('')
+    setPackName('')
+    setStarting(false)
+    setApproving(false)
+  }
+
+  const loadResult = useCallback(async (id) => {
+    setResultLoading(true)
+    try {
+      const res = await studioDraftResult(id)
+      setResult(res)
+      const keys = (res.frames || []).map((f) => f.key)
+      setResultFrameKey((prev) => (prev && keys.includes(prev) ? prev : (keys[0] || null)))
+      setPackName((prev) => prev || suggestPackName(res.look_meta || draftRef.current?.meta))
+    } catch (e) {
+      toast.error(e.message || '读取训练结果失败')
+      setResult(null)
+    } finally {
+      setResultLoading(false)
+    }
+  }, [toast])
+
   const openDraft = useCallback(async (id) => {
     if (pendingRef.current) await flushSave()
     resetPreviewState()
+    resetTrainState()
     setStep(1)
     setActiveId(id)
     setDraftLoading(true)
@@ -556,6 +667,8 @@ export default function StudioPage() {
       setDraft(res.draft)
       draftRef.current = res.draft
       setSaveState('idle')
+      if (res.draft.status === 'training') setStep(3)
+      else if (['awaiting', 'approved'].includes(res.draft.status) && res.draft.result) setStep(4)
     } catch (e) {
       toast.error(e.message || '读取草稿失败')
       if (e.status === 404) {
@@ -571,6 +684,7 @@ export default function StudioPage() {
   const backToList = async () => {
     if (pendingRef.current) await flushSave()
     resetPreviewState()
+    resetTrainState()
     setActiveId(null)
     setDraft(null)
     setStep(1)
@@ -657,13 +771,979 @@ export default function StudioPage() {
 
   const openFilePicker = () => fileRef.current?.click()
 
+  const allFrameIds = useMemo(
+    () => (cfg?.training_frames?.items || []).map((f) => f.id),
+    [cfg],
+  )
+  const activeFrameIds = selectedFrameIds ?? allFrameIds
+
+  // 训练中轮询任务进度
+  useEffect(() => {
+    if (!activeId || draft?.status !== 'training') return undefined
+    let alive = true
+    let timer = null
+    const tick = async () => {
+      try {
+        const res = await studioDraftJob(activeId)
+        if (!alive) return
+        setJob(res.job || null)
+        if (res.draft) {
+          setDraft(res.draft)
+          draftRef.current = res.draft
+          syncListFromDraft(res.draft)
+        }
+        const status = res.job?.status
+        if (status === 'done') {
+          toast.success('训练完成，已生成对比结果')
+          setTrainError('')
+          setStep(4)
+          refreshDraftList()
+          loadResult(activeId)
+          return
+        }
+        if (status === 'failed') {
+          setTrainError(res.job?.error || res.job?.detail || '训练失败')
+          toast.error(res.job?.error || res.job?.detail || '训练失败')
+          refreshDraftList()
+          return
+        }
+        if (status === 'cancelled') {
+          setTrainError('训练已取消')
+          refreshDraftList()
+          return
+        }
+      } catch (e) {
+        if (!alive) return
+        setTrainError(e.message || '读取训练进度失败')
+      }
+      timer = setTimeout(tick, 700)
+    }
+    tick()
+    return () => {
+      alive = false
+      if (timer) clearTimeout(timer)
+    }
+  }, [activeId, draft?.status, loadResult, refreshDraftList, toast, syncListFromDraft])
+
+  // 打开已有训练结果时按需读取完整结果
+  useEffect(() => {
+    if (step !== 4 || !activeId || result) return
+    if (draftRef.current?.result) loadResult(activeId)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [step, activeId])
+
+  const toggleFrame = (id) => {
+    const current = selectedFrameIds ?? allFrameIds
+    setSelectedFrameIds(current.includes(id)
+      ? current.filter((x) => x !== id)
+      : [...current, id])
+  }
+
+  const openFramePicker = () => frameFileRef.current?.click()
+
+  const handleFrameFiles = async (e) => {
+    const files = Array.from(e.target.files || [])
+    e.target.value = ''
+    if (!files.length) return
+    setFrameImporting(true)
+    const importedIds = []
+    let failed = 0
+    try {
+      for (const file of files) {
+        if (!/\.arw$/i.test(file.name)) {
+          failed += 1
+          toast.error(`${file.name} 不是 .ARW 文件`)
+          continue
+        }
+        try {
+          const res = await studioImportFrame(file)
+          if (res.frame?.id) importedIds.push(res.frame.id)
+        } catch (err) {
+          failed += 1
+          toast.error(`${file.name} 导入失败：${err.message || '未知错误'}`)
+        }
+      }
+      const data = await studioConfig()
+      setCfg(data)
+      if (selectedFrameIds !== null && importedIds.length) {
+        setSelectedFrameIds((prev) => {
+          const base = prev ?? allFrameIds
+          return [...base, ...importedIds.filter((id) => !base.includes(id))]
+        })
+      }
+      if (importedIds.length) {
+        if (step === 2) setBuiltinId(importedIds[0])
+        toast.success(`已导入 ${importedIds.length} 张 RAW，将用于预览、训练与结果对比`)
+      }
+    } catch (err) {
+      toast.error(err.message || '导入 RAW 失败')
+    } finally {
+      setFrameImporting(false)
+      if (failed && !importedIds.length) {
+        // 错误已逐个提示
+      }
+    }
+  }
+
+  const handleDeleteFrame = async (frame) => {
+    const ok = await confirm({
+      title: '删除自定义 RAW？',
+      message: `将从本地移除 ${frame.filename} 及其预览缓存，不会影响已入库的滤镜包。`,
+      confirmText: '删除',
+      danger: true,
+    })
+    if (!ok) return
+    try {
+      await studioDeleteFrame(frame.id)
+      setSelectedFrameIds((prev) => (
+        prev === null ? null : prev.filter((id) => id !== frame.id)
+      ))
+      if (builtinId === frame.id) {
+        const def = builtins.find((b) => b.default && b.ready) || builtins.find((b) => b.ready)
+        setBuiltinId(def?.id || 'iso100')
+      }
+      const data = await studioConfig()
+      setCfg(data)
+      toast.success('已删除自定义 RAW')
+    } catch (err) {
+      toast.error(err.message || '删除自定义 RAW 失败')
+    }
+  }
+
+  const handleStartTraining = async (mode) => {
+    if (!draft) return
+    setTrainError('')
+    if (pendingRef.current) await flushSave()
+    setStarting(true)
+    try {
+      const orderedFrames = allFrameIds.filter((id) => activeFrameIds.includes(id))
+      const res = await studioStartTraining(draft.id, {
+        mode,
+        frames: mode === 'precise' ? orderedFrames : [],
+      })
+      setJob(res.job || null)
+      setDraft(res.draft)
+      draftRef.current = res.draft
+      syncListFromDraft(res.draft)
+      setResult(null)
+      setResultFrameKey(null)
+      setStep(3)
+      toast.success(mode === 'quick' ? '已开始快速拟合' : '已开始精训')
+    } catch (e) {
+      setTrainError(e.message || '启动训练失败')
+      toast.error(e.message || '启动训练失败')
+    } finally {
+      setStarting(false)
+    }
+  }
+
+  const handleCancelTraining = async () => {
+    if (!draft) return
+    const ok = await confirm({
+      title: '取消当前训练任务？',
+      message: '将终止训练子进程；上一次已完成的训练结果（如有）会保留。',
+      confirmText: '取消训练',
+      danger: true,
+    })
+    if (!ok) return
+    try {
+      const res = await studioCancelTraining(draft.id)
+      setJob(res.job || null)
+      setDraft(res.draft)
+      draftRef.current = res.draft
+      syncListFromDraft(res.draft)
+      setTrainError('训练已取消')
+      toast.success('已取消训练')
+      refreshDraftList()
+    } catch (e) {
+      toast.error(e.message || '取消训练失败')
+    }
+  }
+
+  const handleApprove = async () => {
+    if (!draft || !result) return
+    const warnings = []
+    if (!result.replay?.passed) warnings.push('重放校验未通过')
+    const postMean = result.metrics?.all?.post?.de00_mean
+    const preMean = result.metrics?.all?.pre?.de00_mean
+    if (postMean !== undefined && preMean !== undefined && postMean > preMean) {
+      warnings.push('拟合后 ΔE00 未优于拟合前')
+    }
+    if (warnings.length) {
+      const ok = await confirm({
+        title: '质量门禁提示',
+        message: `${warnings.join('；')}。仍要强行入库吗？记录中会保留该信息。`,
+        confirmText: '仍然入库',
+        danger: true,
+      })
+      if (!ok) return
+    }
+    setApproving(true)
+    try {
+      const res = await studioApproveDraft(draft.id, { pack_name: packName.trim() })
+      setDraft(res.draft)
+      draftRef.current = res.draft
+      syncListFromDraft(res.draft)
+      setResult((prev) => (prev ? {
+        ...prev,
+        draft_status: 'approved',
+        pack: res.pack,
+        approved_at: res.draft?.result?.approved_at || prev.approved_at,
+      } : prev))
+      toast.success(res.duplicate ? '已关联素材库中的同名包' : '已入库到素材库')
+      refreshDraftList()
+    } catch (e) {
+      toast.error(e.message || '入库失败')
+    } finally {
+      setApproving(false)
+    }
+  }
+
   const metaErrors = useMemo(() => (draft ? validateMetaClient(draft.meta || {}) : {}), [draft])
-  const currentBuiltin = builtins.find((b) => b.id === builtinId) || builtins.find((b) => b.ready)
+  const frameDefs = cfg?.training_frames?.items || []
+  const customFrames = frameDefs.filter((f) => f.source === 'custom')
+  const customPreviewItems = useMemo(() => customFrames.map((f) => ({
+    id: f.id,
+    filename: f.filename,
+    name: f.filename,
+    size: f.size,
+    ready: true,
+    custom: true,
+    default: false,
+    urls: { before: `/api/studio/frames/${encodeURIComponent(f.id)}/preview` },
+  })), [customFrames])
+  const previewItems = useMemo(
+    () => [...customPreviewItems, ...builtins],
+    [customPreviewItems, builtins],
+  )
+  const currentBuiltin = previewItems.find((b) => b.id === builtinId) || previewItems.find((b) => b.ready)
   const domainInfo = cfg?.input_domains?.find((d) => d.key === draft?.input_domain)
   const statusInfo = draft ? (STATUS_META[draft.status] || STATUS_META.preview) : STATUS_META.preview
   const checks = draft?.report?.checks || []
   const okCount = checks.filter((c) => c.status === 'ok').length
   const warnCount = checks.filter((c) => c.status === 'warn').length
+
+  // ======================= 训练 / 验收派生状态 =======================
+  const hasResult = Boolean(draft?.result) || Boolean(result) || ['awaiting', 'approved'].includes(draft?.status)
+  const maxStep = hasResult ? 4 : (cfg?.features?.train ? 3 : 2)
+  const trainBusy = draft?.status === 'training'
+  const jobActive = job && ['queued', 'running'].includes(job.status)
+  const showTrainProgress = trainBusy || jobActive
+  const readiness = {
+    base: Boolean(cfg?.base_pack?.ready),
+    params: Boolean(cfg?.training_params?.ready),
+  }
+  const quickAllowed = Boolean(cfg?.features?.quick_fit)
+    && readiness.base
+    && draft?.source?.format === 'cube'
+    && (draft?.input_domain || 'display') === 'display'
+  const preciseReady = readiness.base && readiness.params && frameDefs.length >= 3
+  const progressPct = Math.max(0, Math.min(100, Number(job?.progress ?? draft?.training?.progress ?? 0)))
+  const progressStage = job?.stage || draft?.training?.stage || '排队中'
+  const progressDetail = job?.detail || ''
+  const progressSteps = job?.steps || []
+  const trainFailed = draft?.status === 'failed' || job?.status === 'failed'
+
+  // ======================= 第 3 步：训练拟合 =======================
+  const step3View = (
+    <div className="grid items-start gap-3 sm:gap-4 xl:grid-cols-[minmax(0,1fr)_340px]">
+      <div className="min-w-0 space-y-3">
+        {showTrainProgress ? (
+          <section className="panel p-4 sm:p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Spinner className="h-4 w-4 text-accent" />
+                <span className="text-[13px] font-semibold text-ink">训练进行中</span>
+                <Badge tone="info">{draft?.training?.mode_label || (draft?.training?.mode === 'quick' ? '快速拟合' : '精训')}</Badge>
+              </div>
+              <button type="button" className="btn-danger px-2.5 py-1.5 text-[12px]" onClick={handleCancelTraining}>
+                取消训练
+              </button>
+            </div>
+            <div className="mt-4">
+              <div className="mb-1.5 flex items-center justify-between text-[12px]">
+                <span className="font-medium text-ink">{progressStage}</span>
+                <span className="font-mono text-faint">{progressPct}%</span>
+              </div>
+              <div className="h-2 overflow-hidden rounded-full bg-panel3">
+                <div className="h-full rounded-full bg-accent transition-all duration-300" style={{ width: `${progressPct}%` }} />
+              </div>
+              {progressDetail ? <div className="mt-1.5 text-[11.5px] text-dim">{progressDetail}</div> : null}
+            </div>
+            {progressSteps.length ? (
+              <ol className="mt-4 space-y-1.5 border-t border-line pt-3">
+                {progressSteps.map((s, i) => (
+                  <li key={`${s.stage}-${i}`} className="flex items-start gap-2 text-[11.5px]">
+                    <IconCheck className="mt-0.5 h-3 w-3 shrink-0 text-good" />
+                    <span className="text-ink">{s.stage}</span>
+                    {s.detail ? <span className="min-w-0 flex-1 truncate text-faint">{s.detail}</span> : null}
+                  </li>
+                ))}
+              </ol>
+            ) : null}
+            <div className="mt-4 rounded-lg border border-line bg-bg/45 px-3 py-2 text-[11.5px] leading-relaxed text-dim">
+              训练在独立子进程中执行，可继续浏览其它页面或返回草稿列表；进度与结果会持久化到草稿。
+            </div>
+          </section>
+        ) : (
+          <>
+            {trainFailed && trainError ? (
+              <Notice tone="bad" title="训练失败">{trainError}</Notice>
+            ) : null}
+            {trainError && !trainFailed ? <Notice tone="warn">{trainError}</Notice> : null}
+            <section className="panel p-4">
+              <div className="mb-3 flex items-center justify-between gap-2">
+                <span className="text-[13px] font-semibold text-ink">选择拟合模式</span>
+                <span className="text-[11px] text-faint">预调会烘焙进训练目标</span>
+              </div>
+              <div className="grid gap-3 md:grid-cols-2">
+                {(cfg?.training_modes || [
+                  { key: 'precise', label: '精训', desc: 'v17 流程：联合精修 matrix / gamma / coef8（ΔE00 polish），再拟合 405 网格' },
+                  { key: 'quick', label: '快速拟合', desc: '从 cube 格点秒级拟合（显示域 cube）' },
+                ]).map((m) => {
+                  const selected = trainMode === m.key
+                  const isQuick = m.key === 'quick'
+                  const blocked = isQuick && !quickAllowed
+                  return (
+                    <button
+                      key={m.key}
+                      type="button"
+                      onClick={() => setTrainMode(m.key)}
+                      className={cn(
+                        'rounded-xl border p-3.5 text-left transition-colors',
+                        selected
+                          ? 'border-accent/60 bg-accent/8'
+                          : 'border-line bg-bg/40 hover:border-line2',
+                      )}
+                    >
+                      <div className="flex items-center gap-2">
+                        <span className="text-[13px] font-semibold text-ink">{m.label}</span>
+                        {isQuick ? <Badge tone="info">秒级</Badge> : <Badge tone="accent">推荐</Badge>}
+                        {selected ? <IconCircleCheck className="ml-auto h-4 w-4 text-accent" /> : null}
+                      </div>
+                      <div className="mt-1.5 text-[11.5px] leading-relaxed text-dim">{m.desc}</div>
+                      {blocked ? (
+                        <div className="mt-2 text-[11px] leading-relaxed text-warn">
+                          {!readiness.base
+                            ? '快速拟合需要本地基础风格包。'
+                            : draft?.source?.format !== 'cube'
+                              ? 'DCP 不支持快速拟合，请使用精训。'
+                              : '快速拟合仅支持显示域 .cube（当前输入域不是 display）。'}
+                        </div>
+                      ) : null}
+                    </button>
+                  )
+                })}
+              </div>
+            </section>
+
+            {trainMode === 'precise' ? (
+              <section className="panel p-4">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[13px] font-semibold text-ink">训练帧</span>
+                    <Badge tone={activeFrameIds.length >= 3 ? 'info' : 'warn'}>
+                      已选 {activeFrameIds.length} / {frameDefs.length}
+                    </Badge>
+                    <span className="text-[11px] text-faint">整帧划分 train / dev / test，至少 3 张</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      className="btn-ghost px-2 py-1 text-[11.5px]"
+                      disabled={frameImporting}
+                      onClick={openFramePicker}
+                    >
+                      {frameImporting ? <Spinner className="h-3 w-3" /> : <IconUpload className="h-3 w-3" />}
+                      {frameImporting ? '导入中…' : '导入 RAW'}
+                    </button>
+                    <button type="button" className="btn-ghost px-2 py-1 text-[11.5px]" onClick={() => setSelectedFrameIds(null)}>
+                      全选
+                    </button>
+                    <button type="button" className="btn-ghost px-2 py-1 text-[11.5px]" onClick={() => setSelectedFrameIds([])}>
+                      清空
+                    </button>
+                  </div>
+                </div>
+                {frameDefs.length ? (
+                  <div className="grid gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
+                    {frameDefs.map((f) => {
+                      const checked = activeFrameIds.includes(f.id)
+                      const isCustom = f.source === 'custom'
+                      return (
+                        <div
+                          key={f.id}
+                          className={cn(
+                            'flex items-center gap-1 rounded-lg border pr-1 text-[11.5px] transition-colors',
+                            checked
+                              ? 'border-accent/45 bg-accent/8 text-ink'
+                              : 'border-line bg-bg/35 text-dim hover:border-line2',
+                          )}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => toggleFrame(f.id)}
+                            className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-left"
+                          >
+                            <span className={cn(
+                              'flex h-4 w-4 shrink-0 items-center justify-center rounded border',
+                              checked ? 'border-accent bg-accent text-[#1a1208]' : 'border-line2',
+                            )}>
+                              {checked ? <IconCheck className="h-3 w-3" /> : null}
+                            </span>
+                            {isCustom ? (
+                              <img
+                                src={`/api/studio/frames/${encodeURIComponent(f.id)}/preview`}
+                                alt=""
+                                loading="lazy"
+                                className="h-7 w-10 shrink-0 rounded border border-line object-cover"
+                              />
+                            ) : null}
+                            <span className="min-w-0 flex-1 truncate font-mono" title={f.filename}>{f.filename}</span>
+                            <Badge tone={f.source === 'builtin' ? 'default' : isCustom ? 'accent' : 'info'}>
+                              {f.source === 'builtin' ? '内置' : isCustom ? '自定义' : '本地'}
+                            </Badge>
+                          </button>
+                          {isCustom ? (
+                            <button
+                              type="button"
+                              title="删除自定义 RAW"
+                              aria-label={`删除 ${f.filename}`}
+                              onClick={() => handleDeleteFrame(f)}
+                              className="rounded p-1 text-faint transition-colors hover:bg-bad/10 hover:text-bad"
+                            >
+                              <IconTrash className="h-3.5 w-3.5" />
+                            </button>
+                          ) : null}
+                        </div>
+                      )
+                    })}
+                  </div>
+                ) : (
+                  <Notice tone="warn">未发现可用训练帧：请检查本地帧池配置。</Notice>
+                )}
+                <p className="mt-2.5 text-[11px] leading-relaxed text-faint">
+                  默认全选本地可用帧池；可点击「导入 RAW」加入自己的 .ARW 文件（会保存到本地数据目录并生成预览缓存），自定义 RAW 训练后会优先出现在结果页对比帧中。
+                </p>
+              </section>
+            ) : (
+              <section className="panel space-y-2 p-4">
+                <div className="text-[13px] font-semibold text-ink">快速拟合说明</div>
+                <p className="text-[11.5px] leading-relaxed text-dim">
+                  直接从 cube 格点与基础风格包拟合矩阵、96 点色调曲线与 405 网格，不读取训练帧、不依赖 scipy/rawpy；
+                  仅支持显示域 3D .cube，预调同样会烘焙进目标。适合秒级查看机内近似效果。
+                </p>
+                <p className="text-[11px] leading-relaxed text-faint">
+                  若需要更高还原度或 DCP，请使用「精训」。
+                </p>
+                <div className="border-t border-line pt-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[12px] font-medium text-ink">预览用 RAW（可选）</span>
+                    <button
+                      type="button"
+                      className="btn-ghost px-2 py-1 text-[11.5px]"
+                      disabled={frameImporting}
+                      onClick={openFramePicker}
+                    >
+                      {frameImporting ? <Spinner className="h-3 w-3" /> : <IconUpload className="h-3 w-3" />}
+                      {frameImporting ? '导入中…' : '导入 RAW'}
+                    </button>
+                  </div>
+                  <p className="mt-1.5 text-[11px] leading-relaxed text-faint">
+                    快速拟合不读训练帧；导入的自定义 RAW 会优先生成结果页的原片 / 目标 / 拟合 / 差异对比图。
+                  </p>
+                  {customFrames.length ? (
+                    <div className="mt-2 grid gap-1.5 sm:grid-cols-2">
+                      {customFrames.map((f) => (
+                        <div key={f.id} className="flex items-center gap-2 rounded-lg border border-line bg-bg/35 px-2 py-1.5 text-[11.5px]">
+                          <img
+                            src={`/api/studio/frames/${encodeURIComponent(f.id)}/preview`}
+                            alt=""
+                            loading="lazy"
+                            className="h-7 w-10 shrink-0 rounded border border-line object-cover"
+                          />
+                          <span className="min-w-0 flex-1 truncate font-mono text-dim" title={f.filename}>{f.filename}</span>
+                          <Badge tone="accent">自定义</Badge>
+                          <button
+                            type="button"
+                            title="删除自定义 RAW"
+                            aria-label={`删除 ${f.filename}`}
+                            onClick={() => handleDeleteFrame(f)}
+                            className="rounded p-1 text-faint transition-colors hover:bg-bad/10 hover:text-bad"
+                          >
+                            <IconTrash className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+              </section>
+            )}
+
+            <section className="panel flex flex-wrap items-center gap-2 p-3.5">
+              <button type="button" className="btn" onClick={() => setStep(2)}>
+                <IconChevronLeft className="h-3.5 w-3.5" />
+                返回预览微调
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={starting || (trainMode === 'precise'
+                  ? (!preciseReady || activeFrameIds.length < 3)
+                  : !quickAllowed)}
+                onClick={() => handleStartTraining(trainMode)}
+              >
+                {starting ? <Spinner className="h-3.5 w-3.5" /> : <IconWand className="h-3.5 w-3.5" />}
+                {starting ? '正在启动…' : trainMode === 'quick' ? '开始快速拟合' : '开始精训'}
+              </button>
+              <span className="text-[11.5px] text-faint">
+                {trainMode === 'precise'
+                  ? (activeFrameIds.length < 3
+                    ? '请至少选择 3 张训练帧'
+                    : !preciseReady
+                      ? (!readiness.base ? '请先配置本地基础风格包' : '请先配置本地训练关键参数')
+                      : '训练完成后自动进入第 4 步对比验收')
+                  : (quickAllowed ? '预计数秒完成并生成对比结果' : (!readiness.base ? '需要先配置本地基础风格包' : '当前文件不满足快速拟合条件'))}
+              </span>
+            </section>
+          </>
+        )}
+      </div>
+
+      <div className="min-w-0 space-y-3">
+        <section className="panel p-4">
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <span className="text-[13px] font-semibold text-ink">当前滤镜</span>
+            <Badge tone={statusInfo.tone}>{statusInfo.label}</Badge>
+          </div>
+          <div className="space-y-1.5 text-[12px]">
+            <div className="truncate text-ink">{draft?.meta?.look_name || '未命名'}</div>
+            <div className="font-mono text-[11px] text-faint">ID {draft?.meta?.look_id || '-'} · REV {draft?.meta?.revision ?? 1}</div>
+            <div className="text-[11.5px] text-dim">
+              {FORMAT_LABELS[draft?.source?.format] || draft?.source?.format} ·{' '}
+              {draft?.source?.format === 'cube'
+                ? (cfg?.input_domains?.find((d) => d.key === draft?.input_domain)?.label || '显示域 sRGB')
+                : '相机线性域（RAW）'}
+            </div>
+          </div>
+          <div className="mt-3 flex flex-wrap gap-2">
+            <button type="button" className="btn px-2.5 py-1 text-[11.5px]" onClick={() => setStep(1)}>编辑信息</button>
+            <button type="button" className="btn px-2.5 py-1 text-[11.5px]" onClick={() => setStep(2)}>预览微调</button>
+          </div>
+        </section>
+
+        <section className="panel space-y-2 p-4">
+          <div className="text-[13px] font-semibold text-ink">本地准备状态</div>
+          <div className="flex items-center justify-between text-[12px]">
+            <span className="text-dim">基础风格包</span>
+            <Badge tone={readiness.base ? 'good' : 'warn'}>{readiness.base ? '就绪' : '未配置'}</Badge>
+          </div>
+          <div className="flex items-center justify-between text-[12px]">
+            <span className="text-dim">训练关键参数</span>
+            <Badge tone={readiness.params ? 'good' : 'warn'}>{readiness.params ? '本地已配置' : '未配置'}</Badge>
+          </div>
+          {!readiness.base || !readiness.params ? (
+            <Notice tone="warn">
+              {!readiness.base
+                ? '快速拟合与精训都需要本地基础风格包（data/studio/base_pack/，不入公开仓库）。'
+                : '快速拟合可直接使用；精训还需本地 training_params.json（不入公开仓库）。'}
+            </Notice>
+          ) : null}
+        </section>
+
+        {draft?.result ? (
+          <section className="panel space-y-2 p-4">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[13px] font-semibold text-ink">上一次结果</span>
+              <Badge tone={draft.result.replay_passed ? 'good' : 'bad'}>
+                {draft.result.replay_passed ? '重放一致' : '重放异常'}
+              </Badge>
+            </div>
+            <div className="text-[11.5px] leading-relaxed text-dim">
+              {draft.result.mode_label || draft.result.mode} · ΔE00 均值 {fmtNum(draft.result.de00_mean)} · {draft.result.trained_at || ''}
+            </div>
+            <button type="button" className="btn w-full justify-center px-2.5 py-1.5 text-[12px]" onClick={() => setStep(4)}>
+              查看对比验收
+            </button>
+          </section>
+        ) : null}
+      </div>
+    </div>
+  )
+
+  // ======================= 第 4 步：对比验收 =======================
+  const reviewFrame = (result?.frames || []).find((f) => f.key === resultFrameKey) || (result?.frames || [])[0]
+  const reviewRecipe = result?.recipe_summary || {}
+  const reviewParams = result?.params_out || {}
+  const reviewTargetCurve = reviewRecipe.target_curve || []
+  const reviewModelCurve = reviewRecipe.model_curve || []
+  const reviewMeta = result?.look_meta || draft?.meta || {}
+  const reviewApproved = draft?.status === 'approved' || result?.draft_status === 'approved'
+  const reviewPack = result?.pack || draft?.result?.pack || null
+  const reviewGridStats = reviewRecipe.grid_stats || reviewParams.grid_stats
+    || draft?.result?.recipe_summary?.grid_stats || null
+  const reviewFit = reviewRecipe.fit || result?.fit_info || draft?.result?.recipe_summary?.fit || null
+  const reviewAspect = reviewFrame ? `${reviewFrame.width} / ${reviewFrame.height}` : '3 / 2'
+  const reviewStageMaxWidth = reviewFrame
+    ? Math.round(480 * (reviewFrame.width / Math.max(1, reviewFrame.height)))
+    : 720
+  const splitOrder = ['all', 'train', 'dev', 'test'].filter((k) => result?.metrics?.[k])
+  const allPost = result?.metrics?.all?.post || {}
+
+  const step4View = resultLoading ? (
+    <div className="panel flex items-center justify-center gap-2 py-20 text-[13px] text-dim">
+      <Spinner className="h-4 w-4 text-accent" />
+      正在读取训练结果…
+    </div>
+  ) : !result ? (
+    <div className="panel">
+      <EmptyState
+        icon={IconWand}
+        title="尚无训练结果"
+        desc="请先完成快速拟合或精训，再查看对比验收。"
+        action={<button type="button" className="btn-primary" onClick={() => setStep(3)}>前往训练拟合</button>}
+      />
+    </div>
+  ) : (
+    <div className="grid items-start gap-3 sm:gap-4 xl:grid-cols-[minmax(0,1fr)_360px]">
+      <div className="min-w-0 space-y-3">
+        <section className="panel overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-3.5 py-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[13px] font-semibold text-ink">对比验收</span>
+              <Badge tone={result.mode === 'quick' ? 'info' : 'accent'}>{result.mode_label || result.mode}</Badge>
+              <Badge tone={result.replay?.passed ? 'good' : 'bad'}>
+                {result.replay?.passed ? '重放一致' : '重放异常'}
+              </Badge>
+              {reviewPack ? <Badge tone="good">已入库</Badge> : null}
+            </div>
+            <div className="flex items-center gap-2 text-[11px] text-faint">
+              <span>{result.trained_at}</span>
+              {result.duration_ms ? <span>· {(result.duration_ms / 1000).toFixed(1)} s</span> : null}
+            </div>
+          </div>
+
+          <div className="p-3 sm:p-4">
+            {result.frames?.length ? (
+              <>
+                <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {result.frames.map((f) => (
+                      <button
+                        key={f.key}
+                        type="button"
+                        onClick={() => setResultFrameKey(f.key)}
+                        className={cn(
+                          'rounded-md border px-2 py-1 text-[11px] font-medium transition-colors',
+                          reviewFrame?.key === f.key
+                            ? 'border-accent/50 bg-accent/12 text-accent'
+                            : 'border-line bg-bg/45 text-dim hover:text-ink',
+                        )}
+                      >
+                        {f.filename}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex items-center gap-0.5 rounded-lg border border-line bg-bg/50 p-0.5">
+                    {RESULT_VIEWS.map((m) => (
+                      <button
+                        key={m.key}
+                        type="button"
+                        onClick={() => setResultView(m.key)}
+                        className={cn(
+                          'rounded-md px-2 py-1 text-[11px] font-medium transition-colors',
+                          resultView === m.key ? 'bg-panel3 text-ink' : 'text-dim hover:text-ink',
+                        )}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="relative flex justify-center overflow-hidden rounded-lg border border-line bg-black/75">
+                  <div className="relative w-full" style={{ maxWidth: `${reviewStageMaxWidth}px` }}>
+                    {resultView === 'split' ? (
+                      <SplitCompare
+                        key={`${reviewFrame.key}-split`}
+                        beforeSrc={reviewFrame.urls.target}
+                        afterSrc={reviewFrame.urls.fitted}
+                        beforeLabel="目标参考"
+                        afterLabel="机内模拟"
+                        alt={`${reviewFrame.filename} 对比验收`}
+                        aspectRatio={reviewAspect}
+                        initial={50}
+                      />
+                    ) : (
+                      <div className="relative w-full" style={{ aspectRatio: reviewAspect }}>
+                        <img
+                          src={resultView === 'before' ? reviewFrame.urls.before
+                            : resultView === 'target' ? reviewFrame.urls.target
+                              : resultView === 'fitted' ? reviewFrame.urls.fitted
+                                : reviewFrame.urls.diff}
+                          alt={RESULT_VIEWS.find((m) => m.key === resultView)?.label || '验收图'}
+                          draggable={false}
+                          className="absolute inset-0 h-full w-full object-contain"
+                        />
+                        <span className="pointer-events-none absolute top-2 left-2 rounded-md border border-line2 bg-bg/75 px-2 py-0.5 text-[11px] font-medium text-ink backdrop-blur-sm">
+                          {RESULT_VIEWS.find((m) => m.key === resultView)?.label}
+                        </span>
+                        {resultView === 'diff' ? (
+                          <span className="pointer-events-none absolute right-2 bottom-2 rounded-md border border-line bg-bg/75 px-2 py-0.5 text-[10.5px] text-dim">
+                            差异 = |机内模拟 − 目标参考| × 4（白 = 差异大）
+                          </span>
+                        ) : null}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-faint">
+                  <span>样张 {reviewFrame.filename}</span>
+                  <span>·</span>
+                  <span>ΔE00 均值 {fmtNum(reviewFrame.metrics?.de00_mean)} · P95 {fmtNum(reviewFrame.metrics?.de00_p95)}</span>
+                  <span>·</span>
+                  <span>机内模拟由最终 v2 条目经重放 + render.py 前向生成</span>
+                </div>
+              </>
+            ) : (
+              <Notice tone="warn">本次结果未生成对比图（缺少可用的 RAW 预览缓存）。</Notice>
+            )}
+          </div>
+        </section>
+
+        <section className="panel p-4">
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <span className="text-[13px] font-semibold text-ink">拟合指标</span>
+            <span className="text-[11px] text-faint">ΔE00 为主指标，按整帧划分 train / dev / test</span>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[620px] border-collapse text-[11.5px]">
+              <thead>
+                <tr className="border-b border-line text-left text-faint">
+                  <th className="py-1.5 pr-2 font-medium">数据集</th>
+                  <th className="py-1.5 pr-2 font-medium">像素</th>
+                  <th className="py-1.5 pr-2 font-medium">拟合前 ΔE00</th>
+                  <th className="py-1.5 pr-2 font-medium">ΔE00 均值</th>
+                  <th className="py-1.5 pr-2 font-medium">P95</th>
+                  <th className="py-1.5 pr-2 font-medium">最大</th>
+                  <th className="py-1.5 pr-2 font-medium">ΔE76</th>
+                  <th className="py-1.5 font-medium">网格门禁</th>
+                </tr>
+              </thead>
+              <tbody>
+                {splitOrder.map((key) => {
+                  const block = result.metrics[key] || {}
+                  const post = block.post || {}
+                  const pre = block.pre || {}
+                  return (
+                    <tr key={key} className="border-b border-line/60">
+                      <td className="py-1.5 pr-2 font-medium text-ink">{SPLIT_LABELS[key] || key}</td>
+                      <td className="py-1.5 pr-2 font-mono text-dim">{post.pixels ?? '—'}</td>
+                      <td className="py-1.5 pr-2 font-mono text-faint">{fmtNum(pre.de00_mean)}</td>
+                      <td className="py-1.5 pr-2 font-mono font-semibold text-accent">{fmtNum(post.de00_mean)}</td>
+                      <td className="py-1.5 pr-2 font-mono text-dim">{fmtNum(post.de00_p95)}</td>
+                      <td className="py-1.5 pr-2 font-mono text-dim">{fmtNum(post.de00_max)}</td>
+                      <td className="py-1.5 pr-2 font-mono text-dim">{fmtNum(post.de76_mean)}</td>
+                      <td className="py-1.5">
+                        {block.qualify?.passed
+                          ? <Badge tone="good">通过</Badge>
+                          : block.qualify ? <Badge tone="warn">未通过</Badge> : '—'}
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+          <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+            {[
+              ['中性暗部 ΔE00', allPost.neutral_dark?.de00_mean],
+              ['肤色 ΔE00', allPost.skin?.de00_mean],
+              ['高光裁切（拟合）', allPost.highlight_clip?.pred !== undefined ? `${(allPost.highlight_clip.pred * 100).toFixed(2)}%` : undefined],
+              ['高光裁切（目标）', allPost.highlight_clip?.target !== undefined ? `${(allPost.highlight_clip.target * 100).toFixed(2)}%` : undefined],
+            ].map(([label, value]) => (
+              <div key={label} className="rounded-lg border border-line bg-bg/45 px-3 py-2">
+                <div className="text-[10.5px] text-faint">{label}</div>
+                <div className="mt-1 font-mono text-[12.5px] font-medium text-ink">
+                  {typeof value === 'number' ? fmtNum(value, 3) : (value ?? '—')}
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      </div>
+
+      <div className="min-w-0 space-y-3">
+        <section className="panel p-4">
+          <CurveChart
+            curve={reviewTargetCurve}
+            compareCurve={reviewModelCurve}
+            title="目标响应与拟合模型响应"
+            subtitle="Standard 渲染参考 0→1 · 96 点"
+            primaryLabel="实际目标（含预调）"
+            compareLabel="拟合模型（含 coef8/网格）"
+            xLabel="输入参考：Standard 渲染 0 → 1"
+            emptyText="暂无曲线数据"
+          />
+          <div className="mt-3 space-y-3 border-t border-line pt-3">
+            <div>
+              <div className="mb-1.5 text-[11.5px] font-medium text-dim">3×3 矩阵（÷1024）</div>
+              <div className="grid grid-cols-3 gap-1">
+                {(reviewParams.matrix || []).map((v, i) => (
+                  <span key={i} className="rounded border border-line bg-bg/45 px-1.5 py-1 text-center font-mono text-[11px] text-ink">
+                    {fmtNum(v / 1024, 3)}
+                  </span>
+                ))}
+              </div>
+            </div>
+            <div>
+              <div className="mb-1.5 text-[11.5px] font-medium text-dim">coef8 色度系数</div>
+              <div className="flex flex-wrap gap-1">
+                {(reviewParams.coef8 || []).map((v, i) => (
+                  <span key={i} className="rounded border border-line bg-bg/45 px-1.5 py-0.5 font-mono text-[10.5px] text-dim">
+                    {v}
+                  </span>
+                ))}
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-2 text-[11.5px]">
+              <div className="rounded border border-line bg-bg/45 px-2.5 py-1.5">
+                <div className="text-[10.5px] text-faint">405 网格</div>
+                <div className="mt-0.5 font-mono text-ink">
+                  {reviewGridStats ? `${reviewGridStats.nonzero} 非零` : '—'}
+                </div>
+              </div>
+              <div className="rounded border border-line bg-bg/45 px-2.5 py-1.5">
+                <div className="text-[10.5px] text-faint">网格范围 / RMS</div>
+                <div className="mt-0.5 font-mono text-ink">
+                  {reviewGridStats ? `${reviewGridStats.min}..${reviewGridStats.max} / ${reviewGridStats.rms}` : '—'}
+                </div>
+              </div>
+            </div>
+            {reviewFit ? (
+              <div className="space-y-1 text-[11px] leading-relaxed text-faint">
+                <div>
+                  {reviewFit.best_lam !== undefined ? `平滑 λ=${reviewFit.best_lam} · 方案 ${reviewFit.chosen} · ` : ''}
+                  {reviewFit.synthetic_de00_mean !== undefined
+                    ? `合成格点 ΔE00 均值 ${fmtNum(reviewFit.synthetic_de00_mean)}`
+                    : ''}
+                </div>
+                {reviewFit.v17 ? (
+                  <div>
+                    v17 精修：{reviewFit.v17.fit_matrix ? 'matrix' : ''}
+                    {reviewFit.v17.fit_gamma ? `${reviewFit.v17.fit_matrix ? ' + ' : ''}gamma` : ''}
+                    {' '}联合 polish（{reviewFit.v17.polish_rounds} 轮 · prior={reviewFit.v17.coef_prior}）
+                    {reviewFit.v17.polish?.[0]
+                      ? ` · matrix Δ${reviewFit.v17.polish[0].matrix_delta} · gamma Δ${reviewFit.v17.polish[0].gamma_max_abs}`
+                      : ''}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        </section>
+
+        <section className="panel space-y-3 p-4">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[13px] font-semibold text-ink">验收与入库</span>
+            <Badge tone={reviewApproved ? 'good' : 'warn'}>{reviewApproved ? '已入库' : '待验收'}</Badge>
+          </div>
+          <div className="space-y-1 text-[11.5px] text-dim">
+            <div className="truncate">{reviewMeta.look_name || '未命名'} · <span className="font-mono text-faint">{reviewMeta.look_id}</span></div>
+            <div className="text-faint">
+              重放：v{result.replay?.version ?? 2} 条目 {result.replay?.entry_size ?? 2204} B · 包 {result.replay?.entry_bytes ?? 0} B
+              {' '}· {result.replay?.passed ? '字段与指标一致' : '存在不一致'}
+            </div>
+          </div>
+
+          {reviewApproved && reviewPack ? (
+            <>
+              <Notice tone="good">
+                已入库：包「{reviewPack.name}」#{reviewPack.id}（{reviewPack.look_count} 个 Look，{fmtSize(reviewPack.size)}）
+              </Notice>
+              <div className="grid gap-2">
+                <a className="btn justify-center" href={`/api/library/packs/${reviewPack.id}/download`} download>
+                  <IconDownload className="h-3.5 w-3.5" />
+                  下载 v2 包（当前相机生态）
+                </a>
+                <a className="btn justify-center" href={`/api/library/packs/${reviewPack.id}/download?format=v1`} download>
+                  <IconDownload className="h-3.5 w-3.5" />
+                  下载 v1 兼容包（社区 / 旧插件）
+                </a>
+                <a className="btn-primary justify-center" href="/library">
+                  前往素材库查看
+                </a>
+              </div>
+            </>
+          ) : (
+            <>
+              <label className="block space-y-1">
+                <span className="flex items-center justify-between text-[11.5px]">
+                  <span className="text-dim">入库包名</span>
+                  <span className="font-mono text-[10.5px] text-faint">{packName.length} / 56</span>
+                </span>
+                <input
+                  className="field py-1.5 font-mono text-[12px]"
+                  value={packName}
+                  maxLength={56}
+                  spellCheck={false}
+                  placeholder="例如 studio_warm"
+                  onChange={(e) => setPackName(e.target.value)}
+                />
+                <span className="block text-[10.5px] leading-relaxed text-faint">
+                  1–56 位，仅字母数字与点、下划线、连字符；入库生成单 Look ZVLOOK01 v2 包。
+                </span>
+              </label>
+              {!result.replay?.passed ? (
+                <Notice tone="bad">重放校验未通过：入库前请确认配方字段或重新训练。</Notice>
+              ) : null}
+              <div className="grid gap-2">
+                <a className="btn justify-center" href={result.urls?.export_v2} download>
+                  <IconDownload className="h-3.5 w-3.5" />
+                  导出 v2 包（默认）
+                </a>
+                <a className="btn justify-center" href={result.urls?.export_v1} download>
+                  <IconDownload className="h-3.5 w-3.5" />
+                  导出 v1 兼容包
+                </a>
+                <span className="text-[10.5px] leading-relaxed text-faint">
+                  v2 含 coef24 动态色度，为当前相机生态默认；v1 为 2156 B/条兼容格式（社区旧版壳/工具），导出会丢弃 coef24。
+                </span>
+                <button
+                  type="button"
+                  className="btn-primary justify-center"
+                  disabled={approving}
+                  onClick={handleApprove}
+                >
+                  {approving ? <Spinner className="h-3.5 w-3.5" /> : <IconCircleCheck className="h-3.5 w-3.5" />}
+                  {approving ? '正在入库…' : '满意，入库'}
+                </button>
+              </div>
+            </>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2 border-t border-line pt-3">
+            <button type="button" className="btn px-2.5 py-1.5 text-[12px]" onClick={() => setStep(2)}>
+              返回调整
+            </button>
+            <button type="button" className="btn px-2.5 py-1.5 text-[12px]" onClick={() => setStep(3)}>
+              重新训练
+            </button>
+            <button
+              type="button"
+              className="btn-ghost ml-auto px-2 py-1.5 text-[12px] text-faint hover:text-bad"
+              onClick={() => draft && askDeleteDraft(draft)}
+            >
+              <IconTrash className="h-3.5 w-3.5" />
+              放弃并删除
+            </button>
+          </div>
+        </section>
+      </div>
+    </div>
+  )
 
   // ======================= 工作区视图 =======================
   if (activeId) {
@@ -674,6 +1754,14 @@ export default function StudioPage() {
 
     return (
       <div className="mx-auto max-w-[1500px] p-3 sm:p-5">
+        <input
+          ref={frameFileRef}
+          type="file"
+          accept=".arw,.ARW"
+          multiple
+          className="hidden"
+          onChange={handleFrameFiles}
+        />
         <div className="mb-2 flex flex-wrap items-center gap-2">
           <button type="button" className="btn-ghost -ml-2" onClick={backToList}>
             <IconChevronLeft className="h-4 w-4" />
@@ -726,7 +1814,7 @@ export default function StudioPage() {
         ) : (
           <>
             <div className="mb-3">
-              <StudioSteps step={step} onJump={(n) => setStep(n)} />
+              <StudioSteps step={step} maxStep={maxStep} onJump={(n) => setStep(n)} />
             </div>
 
             {/* ============ 第 1 步：导入校验 ============ */}
@@ -812,13 +1900,16 @@ export default function StudioPage() {
                     <section className="panel p-4">
                       <CurveChart
                         curve={draft.report?.tone_curve}
-                        title="目标色调曲线"
-                        subtitle={draft.source.format === 'cube' ? '中性对角线 · 96 点' : 'ProfileToneCurve · 96 点'}
-                        primaryLabel="目标亮度"
+                        title="滤镜自身中性曲线"
+                        subtitle={draft.source.format === 'cube'
+                          ? '滤镜输入域 · 96 点（不含基座与预调）'
+                          : 'ProfileToneCurve · 96 点（不含基座与预调）'}
+                        primaryLabel="源曲线响应"
+                        xLabel="滤镜输入域 0 → 1"
                         emptyText="该文件未提供可显示的色调曲线"
                       />
                       <p className="mt-2 text-[11px] leading-relaxed text-faint">
-                        矩阵与 405 网格摘要将在训练拟合后展示。
+                        这是滤镜文件自身在其输入域的响应；结果页会展示相机线性输入域上「实际目标（含预调）与拟合模型」的同域响应。
                       </p>
                     </section>
                   </div>
@@ -932,7 +2023,7 @@ export default function StudioPage() {
                   </button>
                 </div>
               </div>
-            ) : (
+            ) : step === 2 ? (
               /* ============ 第 2 步：预览微调（真实目标 + 专业调色） ============ */
               <div className="grid items-start gap-3 sm:gap-4 xl:grid-cols-[minmax(0,1fr)_360px]">
                 <div className="min-w-0 space-y-3">
@@ -944,9 +2035,11 @@ export default function StudioPage() {
                           <span className="text-[13px] font-semibold text-ink">效果预览</span>
                         </div>
                         <BuiltinPicker
-                          items={builtins}
+                          items={previewItems}
                           currentId={builtinId}
                           loading={false}
+                          importing={frameImporting}
+                          onImport={openFramePicker}
                           onSelect={(item) => setBuiltinId(item.id)}
                         />
                         <div className="flex items-center gap-0.5 rounded-lg border border-line bg-bg/50 p-0.5">
@@ -1041,8 +2134,14 @@ export default function StudioPage() {
                         <span>
                           {draft.source.format === 'cube'
                             ? `cube 输入域：${domainLabel || draft.input_domain || 'display'}`
-                            : 'DCP：内置 RAW 相机线性域 → 便携 look'}
+                            : 'DCP：RAW 相机线性域 → 便携 look'}
                         </span>
+                        {currentBuiltin?.custom ? (
+                          <>
+                            <span>·</span>
+                            <span>自定义 RAW 样张</span>
+                          </>
+                        ) : null}
                         <span>·</span>
                         <span>右侧预调实时烘焙到目标效果，所有改动自动保存</span>
                       </div>
@@ -1054,16 +2153,32 @@ export default function StudioPage() {
                       <IconChevronLeft className="h-3.5 w-3.5" />
                       返回导入校验
                     </button>
-                    <button type="button" className="btn-primary" disabled title="训练拟合将在 M1/M2 接入">
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      disabled={starting || !preciseReady}
+                      title={preciseReady ? '按 v17 流程联合精修 matrix/gamma/coef8，再拟合 405 网格' : '需要本地训练关键参数与基础风格包'}
+                      onClick={() => handleStartTraining('precise')}
+                    >
                       <IconWand className="h-3.5 w-3.5" />
-                      开始训练
+                      开始精训
                     </button>
-                    <button type="button" className="btn" disabled title="快速拟合将在 M1 接入">
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={starting || !quickAllowed}
+                      title={quickAllowed ? '从 cube 格点秒级拟合' : '快速拟合仅支持显示域 .cube'}
+                      onClick={() => handleStartTraining('quick')}
+                    >
                       快速拟合
                     </button>
+                    <button type="button" className="btn" onClick={() => setStep(3)}>
+                      训练设置
+                    </button>
                     <span className="text-[11.5px] text-faint">
-                      训练拟合与对比验收将在 M1 / M2 接入；当前已完成真实目标预览与专业预调节。
+                      预调会烘焙进训练目标；完成后进入对比验收，满意才入库。
                     </span>
+                    {trainError ? <span className="text-[11.5px] text-bad">{trainError}</span> : null}
                   </section>
                 </div>
 
@@ -1107,6 +2222,10 @@ export default function StudioPage() {
                   {cfgError ? <Notice tone="bad" className="mt-3">加载工坊配置失败：{cfgError}</Notice> : null}
                 </div>
               </div>
+            ) : step === 3 ? (
+              step3View
+            ) : (
+              step4View
             )}
           </>
         )}
@@ -1170,7 +2289,7 @@ export default function StudioPage() {
         <section className="panel p-4">
           <div className="mb-3 flex items-center justify-between gap-2">
             <span className="text-[13px] font-semibold text-ink">本地准备状态</span>
-            <Badge tone="info">预览已接入</Badge>
+            <Badge tone="info">{cfg?.stage === 'M1' ? '训练已接入' : '预览已接入'}</Badge>
           </div>
           {cfg ? (
             <div className="space-y-2.5 text-[12px]">
@@ -1198,7 +2317,7 @@ export default function StudioPage() {
               <div className="flex items-center justify-between gap-2">
                 <span className="text-dim">训练关键参数</span>
                 <Badge tone={cfg.training_params?.ready ? 'good' : 'warn'}>
-                  {cfg.training_params?.ready ? '本地已配置' : '未配置（M1 起需要）'}
+                  {cfg.training_params?.ready ? '本地已配置' : '未配置（训练前需配置）'}
                 </Badge>
               </div>
               {!cfg.base_pack?.ready ? (
@@ -1214,7 +2333,7 @@ export default function StudioPage() {
             </div>
           )}
           <div className="mt-3 border-t border-line pt-3 text-[11.5px] leading-relaxed text-faint">
-            已接入：导入校验、草稿管理、真实目标预览（cube / DCP）与专业预调节（影调、白平衡、HSL 颜色混合、分离色调）。训练拟合、对比验收与入库将在 M1 / M2 接入。
+            已接入：导入校验、真实目标预览与专业预调、快速拟合、精训（v17：matrix/gamma/coef8 联合 polish + 405 网格 + 重放校验）、对比验收、单 Look 入库与 v1 兼容导出。
           </div>
         </section>
       </div>

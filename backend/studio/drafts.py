@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import threading
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -69,13 +70,22 @@ class DraftStore:
     def _write_json(path: Path, data: dict) -> None:
         tmp = path.with_name(path.name + ".tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
+        for attempt in range(20):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if attempt == 19:
+                    raise
+                time.sleep(0.05)
 
     @staticmethod
     def _summary(draft: dict) -> dict:
         report = draft.get("report") or {}
         source = draft.get("source") or {}
-        return {
+        result = draft.get("result") or {}
+        train = draft.get("training") or {}
+        out = {
             "id": draft.get("id"),
             "status": draft.get("status", "preview"),
             "created_at": draft.get("created_at"),
@@ -90,6 +100,28 @@ class DraftStore:
             "summary": report.get("summary") or {},
             "warning_count": len(report.get("warnings") or []),
         }
+        if result:
+            all_metrics = (result.get("metrics") or {}).get("all") or {}
+            pack = result.get("pack") or {}
+            out["result"] = {
+                "mode": result.get("mode"),
+                "mode_label": result.get("mode_label"),
+                "de00_mean": all_metrics.get("de00_mean"),
+                "de00_p95": all_metrics.get("de00_p95"),
+                "replay_passed": result.get("replay_passed"),
+                "trained_at": result.get("trained_at"),
+                "pack_id": pack.get("id"),
+                "pack_name": result.get("pack_name") or pack.get("name"),
+            }
+        if train:
+            out["training"] = {
+                "mode": train.get("mode"),
+                "status": train.get("status"),
+                "stage": train.get("stage"),
+                "progress": train.get("progress"),
+                "error": train.get("error"),
+            }
+        return out
 
     def draft_dir(self, draft_id: str) -> Path:
         target = self._dir(draft_id)
@@ -225,6 +257,15 @@ class DraftStore:
                 merged_pre = {**(draft.get("pre_adjust") or {}), **raw}
                 draft["pre_adjust"] = normalize_pre_adjust(merged_pre)
 
+            draft["updated_at"] = _now()
+            self._write_json(self._dir(draft_id) / "draft.json", draft)
+            return draft
+
+    def set_fields(self, draft_id: str, **fields) -> dict:
+        """服务端/训练子进程内部更新字段（不经过 HTTP 白名单）。"""
+        with self._lock:
+            draft = self.get(draft_id)
+            draft.update(fields)
             draft["updated_at"] = _now()
             self._write_json(self._dir(draft_id) / "draft.json", draft)
             return draft

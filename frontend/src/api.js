@@ -166,6 +166,19 @@ export async function studioImportFile(file) {
   })
 }
 
+export async function studioImportFrame(file) {
+  const buf = await file.arrayBuffer()
+  return apiFetch(`/api/studio/frames/import?filename=${encodeURIComponent(file.name)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body: buf,
+  })
+}
+
+export function studioDeleteFrame(id) {
+  return apiFetch(`/api/studio/frames/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
 export function studioPatchDraft(id, patch) {
   return apiFetch(`/api/studio/drafts/${encodeURIComponent(id)}`, {
     method: 'PATCH',
@@ -184,5 +197,37 @@ export function studioPreviewDraft(id, body, opts = {}) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
     signal: opts.signal,
+  })
+}
+
+export function studioStartTraining(id, body) {
+  return apiFetch(`/api/studio/drafts/${encodeURIComponent(id)}/train`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+}
+
+export function studioCancelTraining(id) {
+  return apiFetch(`/api/studio/drafts/${encodeURIComponent(id)}/cancel`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  })
+}
+
+export function studioDraftJob(id) {
+  return apiFetch(`/api/studio/drafts/${encodeURIComponent(id)}/job`)
+}
+
+export function studioDraftResult(id) {
+  return apiFetch(`/api/studio/drafts/${encodeURIComponent(id)}/result`)
+}
+
+export function studioApproveDraft(id, body) {
+  return apiFetch(`/api/studio/drafts/${encodeURIComponent(id)}/approve`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body || {}),
   })
 }

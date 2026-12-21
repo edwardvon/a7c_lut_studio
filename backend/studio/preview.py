@@ -14,6 +14,7 @@ import time
 import uuid
 from collections import OrderedDict
 from pathlib import Path
+from urllib.parse import quote
 
 import numpy as np
 from PIL import Image
@@ -261,7 +262,7 @@ class StudioPreviewService:
     def _target_dcp(self, profile: DcpProfile, orig: np.ndarray, raw_npz: Path) -> np.ndarray:
         h, w = orig.shape[:2]
         if not raw_npz.is_file():
-            raise StudioError(422, "raw_required", "DCP 预览需要内置 RAW 的线性域缓存")
+            raise StudioError(422, "raw_required", "DCP 预览需要 RAW 的线性域缓存")
         try:
             arr = np.asarray(np.load(str(raw_npz))["arr"], dtype=np.float64)
         except Exception as exc:
@@ -275,27 +276,38 @@ class StudioPreviewService:
 
     # ---------------- 对外接口 ----------------
     def render(self, draft_id: str, source_dir: Path, draft: dict,
-               builtin_id: str, pre_adjust_raw: dict | None) -> dict:
+               builtin_id: str | None, pre_adjust_raw: dict | None,
+               frame_assets: dict | None = None) -> dict:
         source = draft.get("source") or {}
         fmt = source.get("format")
         sha = source.get("sha256") or ""
         filename = source.get("filename") or ""
         stored = source.get("stored_name") or f"source.{fmt}"
         input_domain = draft.get("input_domain") or "display"
-        png_path, raw_npz = self._builtin_paths(builtin_id)
+        if frame_assets is not None:
+            image_id = str(frame_assets["id"])
+            png_path = Path(frame_assets["preview"])
+            raw_npz = Path(frame_assets["raw_linear"])
+            image_key = f"frame:{image_id}"
+            before_url = f"/api/studio/frames/{quote(image_id, safe='')}/preview"
+        else:
+            image_id = str(builtin_id or "")
+            png_path, raw_npz = self._builtin_paths(image_id)
+            image_key = f"builtin:{image_id}"
+            before_url = f"/api/preview/builtin/{quote(image_id, safe='')}/preview"
         t0 = time.time()
         with self._lock:
-            cached = self._origs.get(builtin_id)
+            cached = self._origs.get(image_key)
             if cached is None:
                 orig = _fit_preview(decode_png_rgb(png_path.read_bytes()))
                 before_u8 = np.clip(orig * 255.0 + 0.5, 0, 255).astype(np.uint8)
                 before_png = _png_bytes(before_u8)
                 cached = (orig.astype(np.float32), before_u8, before_png)
-                self._lru_put(self._origs, builtin_id, cached, ORIG_CACHE_MAX)
+                self._lru_put(self._origs, image_key, cached, ORIG_CACHE_MAX)
             else:
-                self._origs.move_to_end(builtin_id)
+                self._origs.move_to_end(image_key)
             orig, before_u8, before_png = cached
-            target_key = (sha, builtin_id, input_domain if fmt == "cube" else "dcp", fmt)
+            target_key = (sha, image_key, input_domain if fmt == "cube" else "dcp", fmt)
             target = self._targets.get(target_key)
             if target is not None:
                 self._targets.move_to_end(target_key)
@@ -345,7 +357,7 @@ class StudioPreviewService:
             elapsed = int(round((time.time() - t0) * 1000))
             return {
                 "preview_id": pid,
-                "image_id": builtin_id,
+                "image_id": image_id,
                 "format": fmt,
                 "input_domain": input_domain,
                 "width": int(after_u8.shape[1]),
@@ -354,8 +366,8 @@ class StudioPreviewService:
                 "elapsed_ms": elapsed,
                 "histogram": _histogram(after_u8),
                 "urls": {
-                    # 原片地址保持稳定（复用内置预览图路由），避免每次调参重复加载原片造成闪烁
-                    "before": f"/api/preview/builtin/{builtin_id}/preview",
+                    # 原片地址保持稳定（复用内置/自定义帧预览路由），避免调参时重复加载造成闪烁
+                    "before": before_url,
                     "after": f"/api/studio/preview/{pid}/after",
                     "diff": f"/api/studio/preview/{pid}/diff",
                 },

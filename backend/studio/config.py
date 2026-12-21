@@ -196,8 +196,14 @@ def training_params_path() -> Path:
         studio_data_dir() / "training_params.json")
 
 
+def custom_frames_dir() -> Path:
+    """用户手动导入的自定义 RAW 帧目录（本地私有，data/studio/custom_frames/）。"""
+    return _env_path("LUT_STUDIO_CUSTOM_FRAMES") or (
+        studio_data_dir() / "custom_frames")
+
+
 def training_frame_dirs() -> list[tuple[str, Path]]:
-    """训练帧池目录：内置 assets/ 固定参与；本地帧池可用环境变量覆盖。"""
+    """训练帧池目录：内置 assets/ 固定参与；本地帧池可用环境变量覆盖；另含自定义导入。"""
     dirs: list[tuple[str, Path]] = [("builtin", PROJECT_ROOT / "assets")]
     env = os.environ.get("LUT_STUDIO_TRAINING_FRAMES", "").strip()
     if env:
@@ -208,6 +214,7 @@ def training_frame_dirs() -> list[tuple[str, Path]]:
     else:
         local_dir = PROJECT_ROOT.parent / "a7c_custom_lut" / "baseline"
         dirs.append(("local", local_dir))
+    dirs.append(("custom", custom_frames_dir()))
     return dirs
 
 

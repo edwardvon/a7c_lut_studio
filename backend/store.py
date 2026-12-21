@@ -23,7 +23,8 @@ CREATE TABLE IF NOT EXISTS packs (
     digest      TEXT    NOT NULL,
     source      TEXT    NOT NULL DEFAULT 'import',
     raw         BLOB    NOT NULL,
-    created_at  TEXT    NOT NULL
+    created_at  TEXT    NOT NULL,
+    meta_json   TEXT
 );
 
 CREATE TABLE IF NOT EXISTS looks (
@@ -75,6 +76,9 @@ class Store:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._conn() as conn:
             conn.executescript(SCHEMA_SQL)
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(packs)")}
+            if "meta_json" not in cols:
+                conn.execute("ALTER TABLE packs ADD COLUMN meta_json TEXT")
 
     @contextmanager
     def _conn(self):
@@ -91,13 +95,15 @@ class Store:
             conn.close()
 
     # ---------------- 包 ----------------
-    def import_pack(self, data: bytes, filename: str, source: str = "import") -> dict:
+    def import_pack(self, data: bytes, filename: str, source: str = "import",
+                    meta: dict | None = None) -> dict:
         if len(data) > B.MAX_BUNDLE_BYTES:
             raise StoreError(f"文件超过 {B.MAX_BUNDLE_BYTES} 字节上限")
         info = B.parse_bundle(data)
         filename = Path(filename).name
         stem = filename[:-4] if filename.lower().endswith(".bin") else filename
         stem = stem.strip() or "pack"
+        meta_json = json.dumps(meta, ensure_ascii=False) if meta is not None else None
         with self._conn() as conn:
             row = conn.execute(
                 "SELECT id FROM packs WHERE md5 = ?", (info["md5"],)
@@ -106,11 +112,12 @@ class Store:
                 return {"duplicate": True, "pack": self._pack_summary(conn, row["id"])}
             cur = conn.execute(
                 """INSERT INTO packs (name, filename, version, entry_size, look_count,
-                                      size, md5, digest, source, raw, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                      size, md5, digest, source, raw, created_at, meta_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (stem, filename if filename.lower().endswith(".bin") else stem + ".bin",
                  info["version"], info["entry_size"], info["count"], info["size"],
-                 info["md5"], info["digest"], source, sqlite3.Binary(data), _now()),
+                 info["md5"], info["digest"], source, sqlite3.Binary(data), _now(),
+                 meta_json),
             )
             pack_id = cur.lastrowid
             for ent in info["entries"]:
@@ -138,25 +145,38 @@ class Store:
                 )
             return {"duplicate": False, "pack": self._pack_summary(conn, pack_id)}
 
+    @staticmethod
+    def _pack_row(row: sqlite3.Row) -> dict:
+        out = dict(row)
+        raw_meta = out.pop("meta_json", None)
+        if raw_meta:
+            try:
+                out["meta"] = json.loads(raw_meta)
+            except json.JSONDecodeError:
+                out["meta"] = None
+        else:
+            out["meta"] = None
+        return out
+
     def list_packs(self) -> list[dict]:
         with self._conn() as conn:
             rows = conn.execute(
                 """SELECT id, name, filename, version, entry_size, look_count, size,
-                          md5, digest, source, created_at
+                          md5, digest, source, created_at, meta_json
                    FROM packs ORDER BY id DESC"""
             ).fetchall()
-            return [dict(r) for r in rows]
+            return [self._pack_row(r) for r in rows]
 
     def _pack_summary(self, conn: sqlite3.Connection, pack_id: int) -> dict:
         row = conn.execute(
             """SELECT id, name, filename, version, entry_size, look_count, size,
-                      md5, digest, source, created_at
+                      md5, digest, source, created_at, meta_json
                FROM packs WHERE id = ?""",
             (pack_id,),
         ).fetchone()
         if not row:
             raise StoreError("包不存在")
-        return dict(row)
+        return self._pack_row(row)
 
     def get_pack(self, pack_id: int) -> dict:
         with self._conn() as conn:
@@ -220,14 +240,14 @@ class Store:
             return out
 
     # ---------------- 组包 ----------------
-    def build_pack(self, name: str, look_ids: list[int]) -> dict:
-        if not 1 <= len(look_ids) <= B.MAX_CAMERA_LOOKS:
+    def build_pack(self, name: str, look_ids: list[int], version: int = 2) -> dict:
+        if len(look_ids) < 1 or len(look_ids) > B.MAX_CAMERA_LOOKS:
             raise StoreError(f"需要选择 1..{B.MAX_CAMERA_LOOKS} 个 look")
         if len(set(look_ids)) != len(look_ids):
             raise StoreError("look_ids 中存在重复项")
         looks = [self.get_look(i) for i in look_ids]
         recipes = [look["recipe"] for look in looks]
-        data = B.build_bundle(recipes)
+        data = B.build_bundle(recipes, version=version)
         info = B.parse_bundle(data)  # 回读自检
         result = self.import_pack(data, name + ".bin", source="built")
         result["bundle"] = info

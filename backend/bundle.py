@@ -263,22 +263,57 @@ def recipe_to_v2(recipe: dict) -> dict:
     return out
 
 
-def build_bundle(recipes: list[dict]) -> bytes:
-    """把 1..18 条 recipe 按顺序打成 v2 ZVLOOK01 包。"""
+def recipe_to_v1(recipe: dict) -> dict:
+    """把 v2 recipe 降级为 v1（丢弃 coef24，模型域 coef8 还原到 coef）。"""
+    if recipe.get("schema") == ls.SCHEMA:
+        return dict(recipe)
+    if recipe.get("schema") != ls.SCHEMA_V2:
+        raise BundleError(f"不支持的 recipe schema: {recipe.get('schema')!r}")
+    rot_t = ls._rot_model(list(ls.REFERENCE_T))
+    coef = [int(b) + int(t) for b, t in zip(recipe["coef24"][:8], rot_t)]
+    out = {
+        "schema": ls.SCHEMA,
+        "id": recipe["id"],
+        "name": recipe["name"],
+        "revision": recipe.get("revision", 1),
+        "matrix": list(recipe["matrix"]),
+        "coef": coef,
+        "gamma96": list(recipe["gamma96"]),
+        "grid_enabled": bool(recipe.get("grid_enabled", False)),
+        "grid_1620": list(recipe.get("grid_1620") or []),
+        "defaults": dict(recipe.get("defaults") or {}),
+    }
+    return out
+
+
+def build_bundle(recipes: list[dict], version: int = 2) -> bytes:
+    """把 1..18 条 recipe 按顺序打成 ZVLOOK01 包（默认 v2，version=1 兼容社区）。"""
+    if version not in ENTRY_SIZES:
+        raise BundleError(f"不支持的打包版本: {version}")
     if not 1 <= len(recipes) <= MAX_CAMERA_LOOKS:
         raise BundleError(f"需要选择 1..{MAX_CAMERA_LOOKS} 个 look")
     entries = []
     seen = set()
     for idx, recipe in enumerate(recipes, 1):
-        v2 = recipe_to_v2(recipe)
         try:
-            canonical = ls.validate_recipe(v2)
-        except ValueError as exc:
+            if version == 2:
+                target = recipe_to_v2(recipe)
+            else:
+                target = recipe_to_v1(recipe)
+            canonical = ls.validate_recipe(target)
+        except (ValueError, BundleError) as exc:
             raise BundleError(f"第 {idx} 个 look（{recipe.get('id')}）校验失败: {exc}") from exc
         if canonical["id"] in seen:
             raise BundleError(f"所选 look 中存在重复 id: {canonical['id']!r}")
         seen.add(canonical["id"])
         entries.append(ls.pack_recipe_entry(canonical))
-    header = struct.pack("<8sIII", ls.BUNDLE_MAGIC, 2, len(entries), ls.BUNDLE_ENTRY_SIZE_V2)
+    header = struct.pack(
+        "<8sIII", ls.BUNDLE_MAGIC, version, len(entries), ENTRY_SIZES[version])
     body = header + b"".join(entries)
     return body + struct.pack("<I", zlib.crc32(body) & 0xFFFFFFFF)
+
+
+def export_bundle_v1(data: bytes) -> bytes:
+    """把现有 v1/v2 包即时转换为 v1 兼容包（社区/旧插件用）。"""
+    info = parse_bundle(data)
+    return build_bundle([e["recipe"] for e in info["entries"]], version=1)

@@ -106,8 +106,9 @@ export default function LibraryPage() {
   const filteredPacks = useMemo(() => {
     const q = packQuery.trim().toLowerCase()
     if (!q) return packs
+    const sourceLabel = (s) => (s === 'built' ? '组包' : s === 'studio' ? '工坊训练' : '导入')
     return packs.filter((p) =>
-      [p.name, p.filename, p.digest, p.source === 'built' ? '组包' : '导入'].some((v) =>
+      [p.name, p.filename, p.digest, sourceLabel(p.source), p.meta?.look_id, p.meta?.display_name].some((v) =>
         String(v || '').toLowerCase().includes(q),
       ),
     )
@@ -331,8 +332,8 @@ export default function LibraryPage() {
                         >
                           {p.name}
                         </span>
-                        <Badge tone={p.source === 'built' ? 'info' : 'default'}>
-                          {p.source === 'built' ? '组包' : '导入'}
+                        <Badge tone={p.source === 'built' ? 'info' : p.source === 'studio' ? 'accent' : 'default'}>
+                          {p.source === 'studio' ? '工坊训练' : p.source === 'built' ? '组包' : '导入'}
                         </Badge>
                       </div>
                       <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-faint">
@@ -381,8 +382,8 @@ export default function LibraryPage() {
                     <div className="flex flex-wrap items-center gap-2">
                       <h2 className="text-[16px] font-semibold break-all text-ink">{detail.name}</h2>
                       <Badge tone="default">v{detail.version}</Badge>
-                      <Badge tone={detail.source === 'built' ? 'info' : 'default'}>
-                        {detail.source === 'built' ? '组包生成' : '导入'}
+                      <Badge tone={detail.source === 'built' ? 'info' : detail.source === 'studio' ? 'accent' : 'default'}>
+                        {detail.source === 'studio' ? '工坊训练' : detail.source === 'built' ? '组包生成' : '导入'}
                       </Badge>
                       <Badge tone="accent">{detail.look_count} Looks</Badge>
                     </div>
@@ -406,9 +407,18 @@ export default function LibraryPage() {
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
                     {loadingDetail ? <Spinner className="mr-1 h-4 w-4 text-accent" /> : null}
-                    <a className="btn" href={`/api/library/packs/${detail.id}/download`} download>
+                    <a className="btn" href={`/api/library/packs/${detail.id}/download`} download title="ZVLOOK01 v2 包（当前相机生态）">
                       <IconDownload className="h-3.5 w-3.5" />
-                      下载 .bin
+                      下载 .bin（v2）
+                    </a>
+                    <a
+                      className="btn"
+                      href={`/api/library/packs/${detail.id}/download?format=v1`}
+                      download
+                      title="ZVLOOK01 v1 兼容包（2156 B/条，不含 coef24，社区/旧插件用）"
+                    >
+                      <IconDownload className="h-3.5 w-3.5" />
+                      下载 v1 兼容
                     </a>
                     <button type="button" className="btn" onClick={addAll}>
                       <IconLayers className="h-3.5 w-3.5" />
@@ -426,6 +436,31 @@ export default function LibraryPage() {
                   </div>
                 </div>
               </div>
+
+              {detail.meta?.schema === 'studio-look/1' ? (
+                <div className="mx-4 mt-1 rounded-lg border border-accent/25 bg-accent/5 px-3.5 py-2.5 sm:mx-5">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[11.5px]">
+                    <Badge tone="accent">工坊训练</Badge>
+                    <span className="text-dim">{detail.meta.mode_label || detail.meta.mode}</span>
+                    {detail.meta.source?.format ? (
+                      <span className="text-faint">
+                        来源 {String(detail.meta.source.format).toUpperCase()} · {detail.meta.source.filename}
+                      </span>
+                    ) : null}
+                    {detail.meta.trained_at ? <span className="text-faint">训练于 {detail.meta.trained_at}</span> : null}
+                    {detail.meta.replay_passed !== undefined ? (
+                      <Badge tone={detail.meta.replay_passed ? 'good' : 'bad'}>
+                        {detail.meta.replay_passed ? '重放一致' : '重放异常'}
+                      </Badge>
+                    ) : null}
+                    {detail.meta.metrics?.all?.de00_mean !== undefined ? (
+                      <span className="font-mono text-ink">
+                        ΔE00 均值 {Number(detail.meta.metrics.all.de00_mean).toFixed(2)}
+                      </span>
+                    ) : null}
+                  </div>
+                </div>
+              ) : null}
 
               <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 sm:px-5">
                 <SearchInput

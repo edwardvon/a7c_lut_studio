@@ -249,7 +249,7 @@ class DraftServiceTests(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=False):
             cfg = self.service.config_payload()
         self.assertTrue(cfg["base_pack"]["ready"])
-        self.assertEqual(cfg["stage"], "M0")
+        self.assertEqual(cfg["stage"], "M1")
         self.assertEqual(cfg["training_frames"]["local"], 0)
         self.assertEqual(cfg["training_frames"]["builtin"], len(
             [p for p in (ROOT / "assets").iterdir() if p.suffix.lower() == ".arw"]))
@@ -470,7 +470,7 @@ class StudioHttpTests(unittest.TestCase):
         status, cfg = self._request("GET", "/api/studio/config")
         self.assertEqual(status, 200)
         self.assertTrue(cfg["ok"])
-        self.assertEqual(cfg["stage"], "M0")
+        self.assertEqual(cfg["stage"], "M1")
         self.assertIn("pre_adjust_defs", cfg)
 
         # 导入合法 cube

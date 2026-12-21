@@ -10,6 +10,7 @@ data/*.db-wal
 data/*.db-shm
 data/drafts/
 data/studio/
+reports/
 tmp/
 
 # 内置预览图预处理缓存（可由 backend/preprocess_builtin.py 重新生成）

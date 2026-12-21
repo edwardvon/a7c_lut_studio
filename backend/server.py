@@ -259,7 +259,7 @@ class Handler(BaseHTTPRequestHandler):
     # ---------------- 滤镜工坊 ----------------
     def _studio(self):
         if getattr(self.server, "studio", None) is None:
-            self.server.studio = StudioService()
+            self.server.studio = StudioService(store=self.server.store)
         return self.server.studio
 
     def _studio_call(self, fn):
@@ -321,7 +321,8 @@ class Handler(BaseHTTPRequestHandler):
                 pack = self.server.store.get_pack(int(segs[0]))
                 return self._json(200, {"ok": True, "pack": pack})
             if len(segs) == 2 and segs[0].isdigit() and segs[1] == "download":
-                return self._download_pack(int(segs[0]))
+                fmt = parse_qs(parts.query).get("format", ["v2"])[0]
+                return self._download_pack(int(segs[0]), fmt)
         if path == "/api/library/looks":
             q = parse_qs(parts.query).get("q", [""])[0]
             looks = self.server.store.list_looks(q)
@@ -351,12 +352,38 @@ class Handler(BaseHTTPRequestHandler):
             service = self._studio()
             drafts = self._studio_call(lambda: service.list_drafts())
             return self._json(200, {"ok": True, "drafts": drafts})
+        if path.startswith("/api/studio/frames/"):
+            segs = [s for s in path[len("/api/studio/frames/"):].split("/") if s]
+            if len(segs) == 2 and segs[1] == "preview":
+                frame_id = unquote(segs[0])
+                service = self._studio()
+                png = self._studio_call(lambda: service.frame_preview_png(frame_id))
+                return self._send(200, png, "image/png",
+                                  {"Cache-Control": "private, max-age=3600, immutable"})
         if path.startswith("/api/studio/drafts/"):
             segs = [s for s in path[len("/api/studio/drafts/"):].split("/") if s]
             if len(segs) == 1:
                 service = self._studio()
                 draft = self._studio_call(lambda: service.get_draft(segs[0]))
                 return self._json(200, {"ok": True, "draft": draft})
+            if len(segs) >= 2 and segs[1] == "job":
+                service = self._studio()
+                payload = self._studio_call(lambda: service.job_status(segs[0]))
+                return self._json(200, {"ok": True, **payload})
+            if len(segs) >= 2 and segs[1] == "result":
+                service = self._studio()
+                if len(segs) == 2:
+                    payload = self._studio_call(lambda: service.result_payload(segs[0]))
+                    return self._json(200, {"ok": True, **payload})
+                subpath = unquote("/".join(segs[2:]))
+                png = self._studio_call(lambda: service.result_file(segs[0], subpath))
+                return self._send(200, png, "image/png",
+                                  {"Cache-Control": "private, max-age=3600, immutable"})
+            if len(segs) == 2 and segs[1] == "export":
+                fmt = parse_qs(parts.query).get("format", ["v2"])[0]
+                service = self._studio()
+                exp = self._studio_call(lambda: service.export_bundle(segs[0], fmt))
+                return self._send_download(exp["data"], exp["filename"])
             raise ApiError(404, "not_found", "接口不存在")
         if path.startswith("/api/"):
             raise ApiError(404, "not_found", "接口不存在")
@@ -380,16 +407,33 @@ class Handler(BaseHTTPRequestHandler):
             service = self._studio()
             result = self._studio_call(lambda: service.import_file(filename, data))
             return self._json(200, {"ok": True, **result})
+        if path == "/api/studio/frames/import":
+            filename = parse_qs(parts.query).get("filename", [""])[0]
+            data = self._read_body(MAX_ARW_BYTES)
+            service = self._studio()
+            result = self._studio_call(lambda: service.import_frame(filename, data))
+            return self._json(200, {"ok": True, **result})
         if path.startswith("/api/studio/drafts/"):
             segs = [s for s in path[len("/api/studio/drafts/"):].split("/") if s]
-            if len(segs) == 2 and segs[1] == "preview":
+            if len(segs) == 2 and segs[1] in ("preview", "train", "approve"):
                 body = self._read_body(MAX_JSON_BYTES)
                 try:
                     req = json.loads(body.decode("utf-8") or "{}")
                 except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                     raise ApiError(400, "bad_request", f"JSON 解析失败: {exc}") from exc
                 service = self._studio()
-                result = self._studio_call(lambda: service.render_preview(segs[0], req))
+                if segs[1] == "preview":
+                    result = self._studio_call(lambda: service.render_preview(segs[0], req))
+                elif segs[1] == "train":
+                    result = self._studio_call(lambda: service.start_training(segs[0], req))
+                else:
+                    result = self._studio_call(lambda: service.approve_draft(segs[0], req))
+                return self._json(200, {"ok": True, **result})
+            if len(segs) == 2 and segs[1] == "cancel":
+                if self.headers.get("Content-Length"):
+                    self._read_body(MAX_JSON_BYTES)
+                service = self._studio()
+                result = self._studio_call(lambda: service.cancel_training(segs[0]))
                 return self._json(200, {"ok": True, **result})
         raise ApiError(404, "not_found", "接口不存在")
 
@@ -419,6 +463,12 @@ class Handler(BaseHTTPRequestHandler):
                 service = self._studio()
                 self._studio_call(lambda: service.delete_draft(seg))
                 return self._json(200, {"ok": True, "deleted": seg})
+        if path.startswith("/api/studio/frames/"):
+            seg = unquote(path[len("/api/studio/frames/"):].strip("/"))
+            if seg.startswith("custom:") and "/" not in seg:
+                service = self._studio()
+                result = self._studio_call(lambda: service.delete_custom_frame(seg))
+                return self._json(200, {"ok": True, **result})
         if path.startswith("/api/library/packs/"):
             seg = path[len("/api/library/packs/"):].strip("/")
             if seg.isdigit():
@@ -472,19 +522,32 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, "bad_request", str(exc)) from exc
         self._json(200, {"ok": True, **result})
 
-    def _download_pack(self, pack_id: int):
-        try:
-            raw, filename = self.server.store.get_pack_raw(pack_id)
-        except S.StoreError as exc:
-            raise ApiError(404, "not_found", str(exc)) from exc
+    def _send_download(self, raw: bytes, filename: str):
         safe = "".join(c for c in filename if c not in '\\/:*?"<>|\r\n')
         if not safe.lower().endswith(".bin"):
             safe += ".bin"
-        ascii_name = safe.encode("ascii", "ignore").decode() or f"pack_{pack_id}.bin"
+        ascii_name = safe.encode("ascii", "ignore").decode() or "pack.bin"
         disposition = (f'attachment; filename="{ascii_name}"; '
                        f"filename*=UTF-8''{quote(safe)}")
         self._send(200, raw, "application/octet-stream",
                    {"Content-Disposition": disposition})
+
+    def _download_pack(self, pack_id: int, fmt: str = "v2"):
+        try:
+            raw, filename = self.server.store.get_pack_raw(pack_id)
+        except S.StoreError as exc:
+            raise ApiError(404, "not_found", str(exc)) from exc
+        fmt = (fmt or "v2").lower()
+        if fmt == "v1":
+            try:
+                raw = B.export_bundle_v1(raw)
+            except B.BundleError as exc:
+                raise ApiError(422, "bad_pack", f"无法转换 v1 兼容包：{exc}") from exc
+            stem = filename[:-4] if filename.lower().endswith(".bin") else filename
+            filename = stem + "_v1.bin"
+        elif fmt != "v2":
+            raise ApiError(400, "bad_request", "format 只能是 v2 或 v1")
+        self._send_download(raw, filename)
 
     def _send_look_detail(self, look_id: int):
         try:
@@ -509,6 +572,12 @@ class Handler(BaseHTTPRequestHandler):
         err = S.validate_pack_name(name)
         if err:
             raise ApiError(400, "bad_name", err)
+        try:
+            version = int(req.get("version", 2))
+        except (TypeError, ValueError) as exc:
+            raise ApiError(400, "bad_request", "version 只能是 1 或 2") from exc
+        if version not in (1, 2):
+            raise ApiError(400, "bad_request", "version 只能是 1 或 2")
         raw_ids = req.get("look_ids")
         if not isinstance(raw_ids, list) or not raw_ids:
             raise ApiError(400, "bad_request", "look_ids 不能为空")
@@ -521,7 +590,7 @@ class Handler(BaseHTTPRequestHandler):
         if len(set(look_ids)) != len(look_ids):
             raise ApiError(400, "bad_request", "look_ids 中存在重复项")
         try:
-            result = self.server.store.build_pack(name, look_ids)
+            result = self.server.store.build_pack(name, look_ids, version=version)
         except B.BundleError as exc:
             raise ApiError(422, "bad_pack", str(exc)) from exc
         except S.StoreError as exc:
@@ -747,7 +816,7 @@ def main(argv=None) -> int:
             except Exception as exc:
                 print(f"内置预览图预处理失败 {p.name}: {exc}", file=sys.stderr)
         print(f"内置预览图: {ready}/{len(builtin_files)} 已就绪（目录 {BUILTIN_DIR}）")
-    httpd = PlatformServer((args.host, args.port), Handler, store, StudioService())
+    httpd = PlatformServer((args.host, args.port), Handler, store, StudioService(store=store))
     print(f"A7C LUT Studio 已启动: http://{args.host}:{args.port}/")
     print(f"数据库: {args.db}")
     print("按 Ctrl+C 停止")

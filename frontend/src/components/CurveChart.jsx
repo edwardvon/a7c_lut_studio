@@ -37,15 +37,13 @@ export default function CurveChart({
   emptyText = '暂无曲线数据',
   primaryLabel = '目标亮度',
   compareLabel = '拟合 gamma96',
+  xLabel = '输入亮度 0 → 1',
   className,
 }) {
   const primary = buildPoints(curve)
   const compare = buildPoints(compareCurve)
   const hasCurve = primary.length > 0
   const hasCompare = compare.length > 0
-  const fillPath = hasCurve
-    ? `${toPath(primary)} L${primary[primary.length - 1][0].toFixed(2)} ${H - PAD_Y} L${primary[0][0].toFixed(2)} ${H - PAD_Y} Z`
-    : ''
 
   return (
     <div className={cn('space-y-2', className)}>
@@ -55,12 +53,6 @@ export default function CurveChart({
       </div>
       <div className="rounded-lg border border-line bg-bg/50 p-2">
         <svg viewBox={`0 0 ${W} ${H}`} className="block h-[130px] w-full" role="img" aria-label={title}>
-          <defs>
-            <linearGradient id="curveFill" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="#f0a35e" stopOpacity="0.22" />
-              <stop offset="100%" stopColor="#f0a35e" stopOpacity="0.02" />
-            </linearGradient>
-          </defs>
           <rect x={PAD_X} y={PAD_Y} width={W - PAD_X * 2} height={H - PAD_Y * 2}
             fill="rgba(255,255,255,0.015)" stroke="#242a35" strokeWidth="1" />
           {[0.25, 0.5, 0.75].map((t) => (
@@ -68,20 +60,17 @@ export default function CurveChart({
               <line x1={PAD_X + t * (W - PAD_X * 2)} y1={PAD_Y}
                 x2={PAD_X + t * (W - PAD_X * 2)} y2={H - PAD_Y} />
               <line x1={PAD_X} y1={PAD_Y + t * (H - PAD_Y * 2)}
-                x2={W - PAD_X} y2={PAD_Y + t * (H - PAD_Y * 2)} />
+                x2={W - PAD_X} y2={H - PAD_Y} />
             </g>
           ))}
           <line x1={PAD_X} y1={H - PAD_Y} x2={W - PAD_X} y2={PAD_Y}
             stroke="#3a4352" strokeWidth="1" strokeDasharray="3 4" />
           {hasCurve ? (
-            <>
-              <path d={fillPath} fill="url(#curveFill)" />
-              <path d={toPath(primary)} fill="none" stroke="#f0a35e" strokeWidth="1.8"
-                strokeLinecap="round" strokeLinejoin="round" />
-            </>
+            <path d={toPath(primary)} fill="none" stroke="#f0a35e" strokeWidth="2"
+              strokeLinecap="round" strokeLinejoin="round" />
           ) : null}
           {hasCompare ? (
-            <path d={toPath(compare)} fill="none" stroke="#6aa6f0" strokeWidth="1.6"
+            <path d={toPath(compare)} fill="none" stroke="#6aa6f0" strokeWidth="1.8"
               strokeDasharray="4 3" strokeLinecap="round" strokeLinejoin="round" />
           ) : null}
           {!hasCurve ? (
@@ -90,9 +79,14 @@ export default function CurveChart({
             </text>
           ) : null}
         </svg>
-        <div className="mt-1 flex items-center justify-between gap-2 text-[10px] text-faint">
-          <span>输入亮度 0 → 1</span>
-          <span className="flex items-center gap-2">
+        <div className="mt-0.5 flex justify-between px-[3px] font-mono text-[9px] text-faint">
+          <span>0</span>
+          <span>0.5</span>
+          <span>1</span>
+        </div>
+        <div className="mt-1 flex items-center justify-between gap-2 border-t border-line/60 pt-1.5 text-[10px] text-faint">
+          <span className="truncate">{xLabel}</span>
+          <span className="flex shrink-0 items-center gap-2">
             {hasCurve ? (
               <span className="inline-flex items-center gap-1">
                 <span className="inline-block h-[2px] w-3 bg-accent" />
