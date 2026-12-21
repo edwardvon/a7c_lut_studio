@@ -216,6 +216,21 @@ export const IconLock = (p) => (
   </Svg>
 )
 
+export const IconWand = (p) => (
+  <Svg {...p}>
+    <path d="m4 20 11.5-11.5" />
+    <path d="m13.5 6.5 4 4" />
+    <path d="M18 3.5v3M16.5 5h3M6.5 4v2.5M5.25 5.25h2.5M19 15v2.5M17.75 16.25h2.5" />
+  </Svg>
+)
+
+export const IconCircleCheck = (p) => (
+  <Svg {...p}>
+    <circle cx="12" cy="12" r="9" />
+    <path d="m8 12.5 2.8 2.8L16.5 9" />
+  </Svg>
+)
+
 export const IconGrip = (p) => (
   <Svg {...p}>
     <circle cx="9" cy="6" r="1" fill="currentColor" stroke="none" />

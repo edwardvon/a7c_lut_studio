@@ -31,6 +31,8 @@ if str(HERE) not in sys.path:
 import bundle as B  # noqa: E402
 import render as R  # noqa: E402
 import store as S  # noqa: E402
+from studio.errors import StudioError  # noqa: E402
+from studio.service import StudioService  # noqa: E402
 
 PROJECT_ROOT = HERE.parent
 STATIC_DIR = PROJECT_ROOT / "static"
@@ -45,6 +47,7 @@ MAX_IMPORT_BYTES = 65536
 MAX_IMAGE_BYTES = 40 * 1024 * 1024
 MAX_ARW_BYTES = 128 * 1024 * 1024
 MAX_JSON_BYTES = 1 * 1024 * 1024
+MAX_STUDIO_IMPORT_BYTES = 64 * 1024 * 1024
 MAX_RENDER_LOOKS = 6
 RESULT_CACHE_MAX = 12
 
@@ -170,12 +173,14 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---------------- 基础响应 ----------------
     def _send(self, status: int, body: bytes, ctype: str, extra: dict | None = None):
+        extra = dict(extra or {})
+        cache_control = extra.pop("Cache-Control", "no-store")
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache_control)
         self.send_header("X-Content-Type-Options", "nosniff")
-        for key, value in (extra or {}).items():
+        for key, value in extra.items():
             self.send_header(key, value)
         self.end_headers()
         if self.command != "HEAD" and body:
@@ -242,6 +247,26 @@ class Handler(BaseHTTPRequestHandler):
             self._error(exc.status, exc.code, exc.message)
         except Exception as exc:  # pragma: no cover - 兜底
             self._error(500, "internal", f"服务器内部错误: {exc}")
+
+    def do_PATCH(self):  # noqa: N802
+        try:
+            self._route_patch()
+        except ApiError as exc:
+            self._error(exc.status, exc.code, exc.message)
+        except Exception as exc:  # pragma: no cover - 兜底
+            self._error(500, "internal", f"服务器内部错误: {exc}")
+
+    # ---------------- 滤镜工坊 ----------------
+    def _studio(self):
+        if getattr(self.server, "studio", None) is None:
+            self.server.studio = StudioService()
+        return self.server.studio
+
+    def _studio_call(self, fn):
+        try:
+            return fn()
+        except StudioError as exc:
+            raise ApiError(exc.status, exc.code, exc.message) from exc
 
     def _route_get(self):
         parts = urlsplit(self.path)
@@ -310,6 +335,29 @@ class Handler(BaseHTTPRequestHandler):
             segs = [s for s in rest.split("/") if s]
             if len(segs) >= 2:
                 return self._serve_render_result(segs[0], "/".join(segs[1:]))
+        if path == "/api/studio/config":
+            service = self._studio()
+            payload = self._studio_call(lambda: service.config_payload())
+            return self._json(200, {"ok": True, **payload})
+        if path.startswith("/api/studio/preview/"):
+            segs = [s for s in path[len("/api/studio/preview/"):].split("/") if s]
+            if len(segs) == 2:
+                service = self._studio()
+                png = self._studio_call(lambda: service.preview_png(segs[0], segs[1]))
+                return self._send(200, png, "image/png",
+                                  {"Cache-Control": "private, max-age=3600, immutable"})
+            raise ApiError(404, "not_found", "预览结果不存在")
+        if path == "/api/studio/drafts":
+            service = self._studio()
+            drafts = self._studio_call(lambda: service.list_drafts())
+            return self._json(200, {"ok": True, "drafts": drafts})
+        if path.startswith("/api/studio/drafts/"):
+            segs = [s for s in path[len("/api/studio/drafts/"):].split("/") if s]
+            if len(segs) == 1:
+                service = self._studio()
+                draft = self._studio_call(lambda: service.get_draft(segs[0]))
+                return self._json(200, {"ok": True, "draft": draft})
+            raise ApiError(404, "not_found", "接口不存在")
         if path.startswith("/api/"):
             raise ApiError(404, "not_found", "接口不存在")
         return self._serve_static(path)
@@ -326,10 +374,51 @@ class Handler(BaseHTTPRequestHandler):
             return self._render_preview(parts.query)
         if path == "/api/render/original":
             return self._render_original(parts.query)
+        if path == "/api/studio/import":
+            filename = parse_qs(parts.query).get("filename", [""])[0]
+            data = self._read_body(MAX_STUDIO_IMPORT_BYTES)
+            service = self._studio()
+            result = self._studio_call(lambda: service.import_file(filename, data))
+            return self._json(200, {"ok": True, **result})
+        if path.startswith("/api/studio/drafts/"):
+            segs = [s for s in path[len("/api/studio/drafts/"):].split("/") if s]
+            if len(segs) == 2 and segs[1] == "preview":
+                body = self._read_body(MAX_JSON_BYTES)
+                try:
+                    req = json.loads(body.decode("utf-8") or "{}")
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise ApiError(400, "bad_request", f"JSON 解析失败: {exc}") from exc
+                service = self._studio()
+                result = self._studio_call(lambda: service.render_preview(segs[0], req))
+                return self._json(200, {"ok": True, **result})
+        raise ApiError(404, "not_found", "接口不存在")
+
+    def _route_patch(self):
+        parts = urlsplit(self.path)
+        path = parts.path
+        if path.startswith("/api/studio/drafts/"):
+            segs = [s for s in path[len("/api/studio/drafts/"):].split("/") if s]
+            if len(segs) == 1:
+                body = self._read_body(MAX_JSON_BYTES)
+                try:
+                    patch = json.loads(body.decode("utf-8") or "{}")
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise ApiError(400, "bad_request", f"JSON 解析失败: {exc}") from exc
+                if not isinstance(patch, dict):
+                    raise ApiError(400, "bad_request", "请求体必须是 JSON 对象")
+                service = self._studio()
+                draft = self._studio_call(lambda: service.update_draft(segs[0], patch))
+                return self._json(200, {"ok": True, "draft": draft})
         raise ApiError(404, "not_found", "接口不存在")
 
     def _route_delete(self):
         path = urlsplit(self.path).path
+        if path.startswith("/api/studio/drafts/"):
+            seg = path[len("/api/studio/drafts/"):].strip("/")
+            if seg and "/" not in seg:
+                service = self._studio()
+                self._studio_call(lambda: service.delete_draft(seg))
+                return self._json(200, {"ok": True, "deleted": seg})
         if path.startswith("/api/library/packs/"):
             seg = path[len("/api/library/packs/"):].strip("/")
             if seg.isdigit():
@@ -630,9 +719,10 @@ class PlatformServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, addr, handler, store: S.Store):
+    def __init__(self, addr, handler, store: S.Store, studio: StudioService | None = None):
         super().__init__(addr, handler)
         self.store = store
+        self.studio = studio
 
 
 def main(argv=None) -> int:
@@ -657,7 +747,7 @@ def main(argv=None) -> int:
             except Exception as exc:
                 print(f"内置预览图预处理失败 {p.name}: {exc}", file=sys.stderr)
         print(f"内置预览图: {ready}/{len(builtin_files)} 已就绪（目录 {BUILTIN_DIR}）")
-    httpd = PlatformServer((args.host, args.port), Handler, store)
+    httpd = PlatformServer((args.host, args.port), Handler, store, StudioService())
     print(f"A7C LUT Studio 已启动: http://{args.host}:{args.port}/")
     print(f"数据库: {args.db}")
     print("按 Ctrl+C 停止")

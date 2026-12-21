@@ -7,6 +7,7 @@ import { Spinner } from './ui.jsx'
 
 const TITLES = {
   '/preview': '预览工作台',
+  '/studio': '滤镜工坊',
   '/camera': '相机',
   '/library': '素材库',
   '/build': '组包',

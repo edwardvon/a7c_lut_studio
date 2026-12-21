@@ -9,6 +9,7 @@ import TopBar from './components/TopBar.jsx'
 import CameraConnectForm from './components/CameraConnectForm.jsx'
 import { Modal } from './components/ui.jsx'
 import PreviewPage from './pages/PreviewPage.jsx'
+import StudioPage from './pages/StudioPage.jsx'
 import CameraPage from './pages/CameraPage.jsx'
 import LibraryPage from './pages/LibraryPage.jsx'
 import BuildPage from './pages/BuildPage.jsx'
@@ -57,6 +58,7 @@ function Shell() {
           <Routes>
             <Route path="/" element={<Navigate to="/preview" replace />} />
             <Route path="/preview" element={<PreviewPage />} />
+            <Route path="/studio" element={<StudioPage />} />
             <Route path="/camera" element={<CameraPage />} />
             <Route path="/library" element={<LibraryPage />} />
             <Route path="/build" element={<BuildPage />} />

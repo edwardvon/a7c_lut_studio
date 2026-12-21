@@ -8,6 +8,8 @@ data/*.db
 data/*.db-journal
 data/*.db-wal
 data/*.db-shm
+data/drafts/
+data/studio/
 tmp/
 
 # 内置预览图预处理缓存（可由 backend/preprocess_builtin.py 重新生成）

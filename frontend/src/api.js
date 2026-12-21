@@ -143,3 +143,46 @@ export async function pushPackToCamera({ base, token, name, blob, overwrite = fa
   const url = `${base}/api/v1/packs/${encodeURIComponent(name)}${overwrite ? '?overwrite=1' : ''}`
   return xhrPut(url, token, blob, onProgress)
 }
+
+/** 滤镜工坊接口 */
+export function studioConfig() {
+  return apiFetch('/api/studio/config')
+}
+
+export function studioListDrafts() {
+  return apiFetch('/api/studio/drafts')
+}
+
+export function studioGetDraft(id) {
+  return apiFetch(`/api/studio/drafts/${encodeURIComponent(id)}`)
+}
+
+export async function studioImportFile(file) {
+  const buf = await file.arrayBuffer()
+  return apiFetch(`/api/studio/import?filename=${encodeURIComponent(file.name)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body: buf,
+  })
+}
+
+export function studioPatchDraft(id, patch) {
+  return apiFetch(`/api/studio/drafts/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  })
+}
+
+export function studioDeleteDraft(id) {
+  return apiFetch(`/api/studio/drafts/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+export function studioPreviewDraft(id, body, opts = {}) {
+  return apiFetch(`/api/studio/drafts/${encodeURIComponent(id)}/preview`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: opts.signal,
+  })
+}
