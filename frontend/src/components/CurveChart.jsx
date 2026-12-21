@@ -39,6 +39,8 @@ export default function CurveChart({
   compareLabel = '拟合 gamma96',
   xLabel = '输入亮度 0 → 1',
   className,
+  compact = false,
+  height = 130,
 }) {
   const primary = buildPoints(curve)
   const compare = buildPoints(compareCurve)
@@ -46,13 +48,13 @@ export default function CurveChart({
   const hasCompare = compare.length > 0
 
   return (
-    <div className={cn('space-y-2', className)}>
+    <div className={cn(compact ? 'space-y-1' : 'space-y-2', className)}>
       <div className="flex items-baseline justify-between gap-2">
-        <span className="text-[12.5px] font-medium text-ink">{title}</span>
-        {subtitle ? <span className="truncate font-mono text-[10.5px] text-faint">{subtitle}</span> : null}
+        <span className={cn('font-medium text-ink', compact ? 'text-[11px]' : 'text-[12.5px]')}>{title}</span>
+        {subtitle && !compact ? <span className="truncate font-mono text-[10.5px] text-faint">{subtitle}</span> : null}
       </div>
-      <div className="rounded-lg border border-line bg-bg/50 p-2">
-        <svg viewBox={`0 0 ${W} ${H}`} className="block h-[130px] w-full" role="img" aria-label={title}>
+      <div className={cn('rounded-lg border border-line bg-bg/50', compact ? 'p-1.5' : 'p-2')}>
+        <svg viewBox={`0 0 ${W} ${H}`} className="block w-full" style={{ height }} role="img" aria-label={title}>
           <rect x={PAD_X} y={PAD_Y} width={W - PAD_X * 2} height={H - PAD_Y * 2}
             fill="rgba(255,255,255,0.015)" stroke="#242a35" strokeWidth="1" />
           {[0.25, 0.5, 0.75].map((t) => (
@@ -84,8 +86,11 @@ export default function CurveChart({
           <span>0.5</span>
           <span>1</span>
         </div>
-        <div className="mt-1 flex items-center justify-between gap-2 border-t border-line/60 pt-1.5 text-[10px] text-faint">
-          <span className="truncate">{xLabel}</span>
+        <div className={cn(
+          'flex items-center justify-between gap-2 border-t border-line/60 text-faint',
+          compact ? 'mt-0.5 pt-1 text-[9px]' : 'mt-1 pt-1.5 text-[10px]',
+        )}>
+          {compact ? <span /> : <span className="truncate">{xLabel}</span>}
           <span className="flex shrink-0 items-center gap-2">
             {hasCurve ? (
               <span className="inline-flex items-center gap-1">

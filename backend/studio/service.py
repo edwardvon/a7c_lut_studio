@@ -456,7 +456,7 @@ class StudioService:
         return self._create_look_draft(
             canon, safe, info["sha256"], origin, info["version"])
 
-    def _look_recipe_for_draft(self, draft: dict, controls=None) -> dict:
+    def _look_bake_for_draft(self, draft: dict, controls=None, refine: bool = True) -> dict:
         source = draft.get("source") or {}
         if source.get("format") != "look":
             raise StudioError(400, "bad_request", "只有 Look 微调草稿支持该操作")
@@ -467,9 +467,12 @@ class StudioService:
         from . import look_edit as LE
         use_controls = controls if controls is not None else look.get("controls")
         try:
-            return LE.effective_recipe(base, use_controls, draft.get("meta") or {})
+            return LE.bake_result(base, use_controls, draft.get("meta") or {}, refine=refine)
         except ValueError as exc:
             raise StudioError(400, "bad_look", str(exc)) from exc
+
+    def _look_recipe_for_draft(self, draft: dict, controls=None) -> dict:
+        return self._look_bake_for_draft(draft, controls)["recipe"]
 
     def render_look_preview(self, draft_id: str, body: dict) -> dict:
         draft = self.get_draft(draft_id)
@@ -480,7 +483,9 @@ class StudioService:
         if not isinstance(base, dict):
             raise StudioError(422, "bad_look", "Look 微调草稿缺少源配方")
         controls = body.get("controls") if "controls" in body else look.get("controls")
-        recipe = self._look_recipe_for_draft(draft, controls)
+        fast = bool(body.get("fast"))
+        baked = self._look_bake_for_draft(draft, controls, refine=not fast)
+        recipe, bake_info = baked["recipe"], baked["bake"]
         image = body.get("image") or {}
         kind = image.get("kind", "builtin") if isinstance(image, dict) else ""
         if kind == "custom":
@@ -495,11 +500,13 @@ class StudioService:
             return self.preview.render_look(
                 draft_id, draft, base, recipe,
                 frame_assets={"id": frame_id, "preview": assets["preview"],
-                              "raw_linear": assets["raw_linear"]})
+                              "raw_linear": assets["raw_linear"]},
+                bake_info=bake_info)
         if kind != "builtin":
             raise StudioError(400, "bad_request", "预览仅支持内置或自定义 RAW 样张")
         builtin_id = str(image.get("id") or "iso100") if isinstance(image, dict) else "iso100"
-        return self.preview.render_look(draft_id, draft, base, recipe, builtin_id=builtin_id)
+        return self.preview.render_look(
+            draft_id, draft, base, recipe, builtin_id=builtin_id, bake_info=bake_info)
 
     # ---------------- 自定义 RAW 帧 ----------------
     def _safe_arw_name(self, filename: str) -> str:
@@ -925,10 +932,33 @@ class StudioService:
         try:
             meta = C.validate_meta(
                 meta, fallback_stem=Path((draft.get("source") or {}).get("filename") or "look").stem)
-            recipe = LE.effective_recipe(look.get("base"), look.get("controls"), meta)
+            baked = LE.bake_result(look.get("base"), look.get("controls"), meta)
+            recipe = baked["recipe"]
+            bake_info = baked["bake"]
         except ValueError as exc:
             raise StudioError(400, "bad_look", f"Look 参数不合法：{exc}") from exc
-        quality = LE.look_quality(recipe)
+        look_q = LE.look_quality(recipe)
+        bake_q = bake_info.get("quality") or {}
+        warnings = list(bake_q.get("warnings") or []) + list(look_q.get("warnings") or [])
+        if any(w.get("severity") == "error" for w in warnings):
+            level = "error"
+        elif warnings:
+            level = "warn"
+        else:
+            level = "ok"
+        quality = {
+            "level": level,
+            "warnings": warnings,
+            "stats": {**look_q.get("stats", {}), **(bake_q.get("stats") or {})},
+        }
+        errors = [w for w in warnings if w.get("severity") == "error"]
+        force = bool(body.get("force"))
+        if errors and not force:
+            detail = "；".join(
+                f"{w['label']}（{w.get('detail', '')}）" for w in errors)
+            raise StudioError(
+                409, "quality_gate",
+                f"烘焙质量门禁未通过：{detail}。可降低调节幅度，或确认强制入库后重试")
         try:
             bundle = B.build_bundle([recipe], version=2)
         except (B.BundleError, ValueError) as exc:
@@ -967,8 +997,14 @@ class StudioService:
             "duration_ms": None,
             "replay_passed": True,
             "quality": quality,
-            "forced_approval": False,
-            "forced_warnings": [],
+            "forced_approval": bool(errors and force),
+            "forced_warnings": errors if (errors and force) else [],
+            "bake": {
+                "candidate": bake_info.get("candidate"),
+                "metrics": bake_info.get("metrics"),
+                "grid_rail_pct": bake_info.get("grid_rail_pct"),
+                "lam": bake_info.get("lam"),
+            },
             "metrics": {},
             "recipe": {
                 "matrix": recipe["matrix"],
@@ -996,6 +1032,7 @@ class StudioService:
             "pack_name": pack_name,
             "approved_at": approved_at,
             "quality": quality,
+            "forced": bool(errors and force),
         }
         updated = self.drafts.set_fields(draft_id, status="approved", result=res_meta)
         return {"pack": pack, "duplicate": imported["duplicate"], "draft": updated}

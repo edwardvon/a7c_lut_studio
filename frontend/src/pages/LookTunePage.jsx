@@ -38,6 +38,7 @@ import {
   IconDownload,
   IconImage,
   IconInfo,
+  IconMenu,
   IconRefresh,
   IconSliders,
   IconTrash,
@@ -60,28 +61,20 @@ const VIEW_MODES = [
   { key: 'after', label: '微调后' },
   { key: 'diff', label: '差异 ×4' },
 ]
-const GRADE_KEYS = new Set([
-  'exposure', 'contrast', 'highlights', 'shadows', 'whites', 'blacks', 'fade',
-  'temperature', 'tint', 'vibrance', 'saturation', 'hue', 'strength',
-])
-const MATRIX_GRADE_KEYS = ['exposure', 'temperature', 'tint', 'vibrance', 'saturation', 'hue', 'fade']
-const DEFAULT_GRADE = {
-  exposure: 0,
-  contrast: 0,
-  highlights: 0,
-  shadows: 0,
-  whites: 0,
-  blacks: 0,
-  fade: 0,
-  temperature: 0,
-  tint: 0,
-  vibrance: 0,
-  saturation: 0,
-  hue: 0,
-  strength: 100,
-  curves: { rgb: [[0, 0], [1, 1]] },
+const IDENTITY_CURVES = {
+  rgb: [[0, 0], [1, 1]],
+  r: [[0, 0], [1, 1]],
+  g: [[0, 0], [1, 1]],
+  b: [[0, 0], [1, 1]],
 }
-const COEF_LABELS = ['剪切 1', '剪切 2', '剪切 3', '剪切 4', '增益 1', '增益 2', '增益 3', '增益 4']
+const FALLBACK_ADJ = {
+  exposure: 0, contrast: 0, highlights: 0, shadows: 0, whites: 0, blacks: 0, fade: 0,
+  temperature: 0, tint: 0, vibrance: 0, saturation: 0, hue: 0,
+  split_shadow_hue: 210, split_shadow_sat: 0,
+  split_highlight_hue: 40, split_highlight_sat: 0, split_balance: 0,
+  strength: 100,
+  curves: IDENTITY_CURVES,
+}
 
 function byteLen(text) {
   return new TextEncoder().encode(String(text || '')).length
@@ -126,57 +119,53 @@ function preloadImage(src) {
   })
 }
 
-function defaultResetControls(draft) {
-  const baseDefaults = draft?.look?.base?.defaults || {
-    contrast: 0, highlights: 0, shadows: 0, saturation: 0, fade: 0, strength10: 10,
-  }
-  return {
-    schema: 'studio-look-tune/2',
-    grade: {
-      ...DEFAULT_GRADE,
-      curves: { rgb: [[0, 0], [1, 1]] },
-    },
-    defaults: { ...baseDefaults },
-    matrix_override: null,
-    coef8_override: null,
-  }
+function cloneJson(value) {
+  return JSON.parse(JSON.stringify(value))
 }
 
-function normalizeLoadedControls(ctrl, draft) {
-  const baseDefaults = draft?.look?.base?.defaults || {
-    contrast: 0, highlights: 0, shadows: 0, saturation: 0, fade: 0, strength10: 10,
+function makeDefaultAdj(cfg) {
+  const src = cfg?.default_pre_adjust
+  if (src && typeof src === 'object') {
+    const copy = cloneJson(src)
+    copy.curves = { ...cloneJson(IDENTITY_CURVES), ...(copy.curves || {}) }
+    return copy
   }
-  if (!ctrl || typeof ctrl !== 'object') return defaultResetControls(draft)
-  if (ctrl.grade) {
-    return {
-      ...ctrl,
-      schema: 'studio-look-tune/2',
-      grade: { ...DEFAULT_GRADE, ...ctrl.grade, curves: { rgb: [[0, 0], [1, 1]], ...(ctrl.grade.curves || {}) } },
-      defaults: { ...baseDefaults, ...(ctrl.defaults || {}) },
+  return cloneJson(FALLBACK_ADJ)
+}
+
+function defaultResetControls(draft, cfg) {
+  return { schema: 'studio-look-tune/3', adj: makeDefaultAdj(cfg) }
+}
+
+function normalizeLoadedControls(ctrl, draft, cfg) {
+  const adj = makeDefaultAdj(cfg)
+  if (!ctrl || typeof ctrl !== 'object') return { schema: 'studio-look-tune/3', adj }
+  if (ctrl.adj && typeof ctrl.adj === 'object') {
+    const loaded = cloneJson(ctrl.adj)
+    const next = { ...adj, ...loaded }
+    next.curves = { ...cloneJson(IDENTITY_CURVES), ...(adj.curves || {}), ...(loaded.curves || {}) }
+    return { schema: 'studio-look-tune/3', adj: next }
+  }
+  // 兼容 studio-look-tune/1（common/tone）与 /2（grade）旧草稿
+  if (ctrl.grade && typeof ctrl.grade === 'object') {
+    const grade = ctrl.grade
+    for (const key of ['exposure', 'contrast', 'highlights', 'shadows', 'whites', 'blacks',
+      'fade', 'temperature', 'tint', 'vibrance', 'saturation', 'hue', 'strength']) {
+      if (grade[key] !== undefined) adj[key] = grade[key]
     }
+    if (grade.curves?.rgb) adj.curves.rgb = cloneJson(grade.curves.rgb)
+    return { schema: 'studio-look-tune/3', adj }
   }
-  // 兼容旧 studio-look-tune/1（common/tone）草稿
   const common = ctrl.common || {}
   const tone = ctrl.tone || {}
-  const grade = {
-    ...DEFAULT_GRADE,
-    exposure: common.exposure ?? 0,
-    temperature: common.temperature ?? 0,
-    tint: common.tint ?? 0,
-    saturation: common.vibrance ?? 0,
-    contrast: tone.contrast ?? 0,
-    blacks: tone.black ? -Math.min(100, Math.round((Number(tone.black) * 100) / 60)) : 0,
-    highlights: tone.highlight ? -Math.min(100, Math.round((Number(tone.highlight) * 100) / 60)) : 0,
-    strength: 100,
-    curves: { rgb: [[0, 0], [1, 1]] },
-  }
-  return {
-    schema: 'studio-look-tune/2',
-    grade,
-    defaults: { ...baseDefaults, ...(ctrl.defaults || {}) },
-    matrix_override: ctrl.matrix_override ?? null,
-    coef8_override: ctrl.coef8_override ?? null,
-  }
+  if (common.exposure !== undefined) adj.exposure = common.exposure
+  if (common.temperature !== undefined) adj.temperature = common.temperature
+  if (common.tint !== undefined) adj.tint = common.tint
+  if (common.vibrance !== undefined) adj.saturation = common.vibrance
+  if (tone.contrast !== undefined) adj.contrast = tone.contrast
+  if (tone.black) adj.blacks = -Math.min(100, Math.round((Number(tone.black) * 100) / 60))
+  if (tone.highlight) adj.highlights = -Math.min(100, Math.round((Number(tone.highlight) * 100) / 60))
+  return { schema: 'studio-look-tune/3', adj }
 }
 
 function originLine(summary = {}, origin = {}) {
@@ -260,9 +249,9 @@ function CellNumber({ value, min, max, disabled, onChange }) {
 
 /* ============================== 入口 / 来源选择 ============================== */
 
-export default function LookTunePage() {
+export default function LookTunePage({ onOpenNav } = {}) {
   const { draftId } = useParams()
-  if (draftId) return <LookTuneWorkspace key={draftId} draftId={draftId} />
+  if (draftId) return <LookTuneWorkspace key={draftId} draftId={draftId} onOpenNav={onOpenNav} />
   return <LookTuneHome />
 }
 
@@ -728,8 +717,9 @@ function LookTuneHome() {
 
 /* ============================== 微调工作区 ============================== */
 
-function LookTuneWorkspace({ draftId }) {
+function LookTuneWorkspace({ draftId, onOpenNav }) {
   const toast = useToast()
+  const confirm = useConfirm()
   const navigate = useNavigate()
   const [draft, setDraft] = useState(null)
   const [loading, setLoading] = useState(true)
@@ -743,6 +733,12 @@ function LookTuneWorkspace({ draftId }) {
   const [preview, setPreview] = useState(null)
   const [previewLoading, setPreviewLoading] = useState(false)
   const [previewError, setPreviewError] = useState('')
+  const [scopeOpen, setScopeOpen] = useState(true)
+  const [showHistogram, setShowHistogram] = useState(true)
+  const [showGamma, setShowGamma] = useState(false)
+  const [scopePos, setScopePos] = useState(null)
+  const scopePanelRef = useRef(null)
+  const previewStageRef = useRef(null)
   const [viewMode, setViewMode] = useState('split')
   const [saveState, setSaveState] = useState('idle')
   const [saveError, setSaveError] = useState('')
@@ -756,7 +752,12 @@ function LookTuneWorkspace({ draftId }) {
   const imageRef = useRef({ kind: 'builtin', id: 'iso100' })
   const seqRef = useRef(0)
   const saveTimerRef = useRef(null)
-  const previewTimerRef = useRef(null)
+  const fastTimerRef = useRef(null)
+  const fastInFlightRef = useRef(false)
+  const fastPendingRef = useRef(null)
+  const finalTimerRef = useRef(null)
+  const finalInFlightRef = useRef(false)
+  const finalPendingRef = useRef(null)
   const metaTimerRef = useRef(null)
   const savingRef = useRef(false)
   const pendingSaveRef = useRef(null)
@@ -770,12 +771,12 @@ function LookTuneWorkspace({ draftId }) {
       : { kind: 'builtin', id: id || 'iso100' }
   )
 
-  const runPreview = useCallback(async (ctrl, image) => {
+  const runPreviewJob = useCallback(async (ctrl, image, fast) => {
     const seq = ++seqRef.current
     setPreviewLoading(true)
     setPreviewError('')
     try {
-      const res = await studioLookPreview(draftId, { controls: ctrl, image })
+      const res = await studioLookPreview(draftId, { controls: ctrl, image, fast })
       if (seq !== seqRef.current) return
       await Promise.all([
         preloadImage(res.urls?.before),
@@ -792,6 +793,52 @@ function LookTuneWorkspace({ draftId }) {
       if (seq === seqRef.current) setPreviewLoading(false)
     }
   }, [draftId])
+
+  const drainFinal = useCallback(async () => {
+    if (finalInFlightRef.current) return
+    const job = finalPendingRef.current
+    if (!job) return
+    finalPendingRef.current = null
+    finalInFlightRef.current = true
+    try {
+      await runPreviewJob(job.ctrl, job.image, false)
+    } finally {
+      finalInFlightRef.current = false
+      if (finalPendingRef.current && !fastInFlightRef.current && !fastPendingRef.current) {
+        drainFinal()
+      }
+    }
+  }, [runPreviewJob])
+
+  const drainFast = useCallback(async () => {
+    if (fastInFlightRef.current) return
+    const job = fastPendingRef.current
+    if (!job) {
+      if (finalPendingRef.current && !finalInFlightRef.current) drainFinal()
+      return
+    }
+    fastPendingRef.current = null
+    fastInFlightRef.current = true
+    try {
+      await runPreviewJob(job.ctrl, job.image, true)
+    } finally {
+      fastInFlightRef.current = false
+      if (fastPendingRef.current) drainFast()
+      else if (finalPendingRef.current && !finalInFlightRef.current) drainFinal()
+    }
+  }, [drainFinal, runPreviewJob])
+
+  const queueFastPreview = useCallback((ctrl, image) => {
+    if (!ctrl) return
+    fastPendingRef.current = { ctrl, image }
+    drainFast()
+  }, [drainFast])
+
+  const queueFinalPreview = useCallback((ctrl, image) => {
+    if (!ctrl) return
+    finalPendingRef.current = { ctrl, image }
+    if (!fastInFlightRef.current && !fastPendingRef.current) drainFinal()
+  }, [drainFinal])
 
   const flushSave = useCallback(() => {
     if (saveTimerRef.current) {
@@ -852,12 +899,20 @@ function LookTuneWorkspace({ draftId }) {
     setMeta(nextMeta)
   }, [draftId])
 
-  const schedulePreview = useCallback((ctrl) => {
-    if (previewTimerRef.current) clearTimeout(previewTimerRef.current)
-    previewTimerRef.current = setTimeout(() => {
-      runPreview(ctrl, imageRef.current)
-    }, 220)
-  }, [runPreview])
+  const schedulePreview = useCallback(() => {
+    // 拖动期间按节流持续发快速预览（仅网格拟合），停手后再做一次高精度联合细化
+    if (!fastTimerRef.current) {
+      fastTimerRef.current = setTimeout(() => {
+        fastTimerRef.current = null
+        queueFastPreview(controlsRef.current, imageRef.current)
+      }, 90)
+    }
+    if (finalTimerRef.current) clearTimeout(finalTimerRef.current)
+    finalTimerRef.current = setTimeout(() => {
+      finalTimerRef.current = null
+      queueFinalPreview(controlsRef.current, imageRef.current)
+    }, 750)
+  }, [queueFastPreview, queueFinalPreview])
 
   const applyControls = useCallback((next) => {
     if (!next || locked) return
@@ -869,7 +924,7 @@ function LookTuneWorkspace({ draftId }) {
     saveTimerRef.current = setTimeout(() => {
       flushSave().catch(() => {})
     }, 520)
-    schedulePreview(next)
+    schedulePreview()
   }, [flushSave, locked, schedulePreview])
 
   useEffect(() => {
@@ -888,7 +943,7 @@ function LookTuneWorkspace({ draftId }) {
           setLoadError('该草稿不是 Look 微调草稿')
           return
         }
-        const ctrl = normalizeLoadedControls(d.draft.look?.controls, d.draft)
+        const ctrl = normalizeLoadedControls(d.draft.look?.controls, d.draft, conf)
         setDraft(d.draft)
         draftRef.current = d.draft
         setControls(ctrl)
@@ -906,7 +961,8 @@ function LookTuneWorkspace({ draftId }) {
         setBuiltins(bis.items || [])
         imageRef.current = { kind: 'builtin', id: 'iso100' }
         setBuiltinId('iso100')
-        runPreview(ctrl, imageRef.current)
+        queueFastPreview(ctrl, imageRef.current)
+        queueFinalPreview(ctrl, imageRef.current)
       } catch (e) {
         if (alive) setLoadError(e.message || '读取草稿失败')
       } finally {
@@ -916,10 +972,11 @@ function LookTuneWorkspace({ draftId }) {
     return () => {
       alive = false
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
-      if (previewTimerRef.current) clearTimeout(previewTimerRef.current)
+      if (fastTimerRef.current) clearTimeout(fastTimerRef.current)
+      if (finalTimerRef.current) clearTimeout(finalTimerRef.current)
       if (metaTimerRef.current) clearTimeout(metaTimerRef.current)
     }
-  }, [draftId, runPreview])
+  }, [draftId, queueFastPreview, queueFinalPreview])
 
   const frameItems = cfg?.training_frames?.items || []
   const customPreviewItems = useMemo(
@@ -940,70 +997,31 @@ function LookTuneWorkspace({ draftId }) {
     [customPreviewItems, builtins],
   )
   const currentBuiltin = previewItems.find((b) => b.id === builtinId) || previewItems.find((b) => b.ready)
-  const lookDefs = useMemo(
-    () => (cfg?.pre_adjust_defs || []).filter((d) => GRADE_KEYS.has(d.key)),
-    [cfg],
-  )
-  const lookGroups = useMemo(
-    () => (cfg?.pre_adjust_groups || []).filter((g) => ['tone', 'curve', 'color'].includes(g.key)),
-    [cfg],
-  )
-  const lookCurveChannels = useMemo(
-    () => (cfg?.curve_channels || []).filter((c) => c.key === 'rgb'),
-    [cfg],
-  )
 
   const handleSelectImage = (item) => {
     setBuiltinId(item.id)
     imageRef.current = imageForId(item.id)
-    runPreview(controlsRef.current, imageRef.current)
+    queueFastPreview(controlsRef.current, imageRef.current)
+    queueFinalPreview(controlsRef.current, imageRef.current)
   }
 
-  const patchGrade = (patch) => {
+  const patchAdj = (patch) => {
     const cur = controlsRef.current
     if (!cur || locked) return
-    const prevGrade = cur.grade || DEFAULT_GRADE
-    const nextGrade = { ...prevGrade, ...patch }
+    const prev = cur.adj || makeDefaultAdj(cfg)
+    const nextAdj = { ...prev, ...patch }
     if (patch.curves) {
-      nextGrade.curves = { ...(prevGrade.curves || {}), ...patch.curves }
+      nextAdj.curves = { ...(prev.curves || IDENTITY_CURVES), ...patch.curves }
     }
-    const next = { ...cur, grade: nextGrade }
-    if (MATRIX_GRADE_KEYS.some((k) => k in patch)) next.matrix_override = null
-    applyControls(next)
-  }
-  const patchDefaults = (key, value) => {
-    const cur = controlsRef.current
-    applyControls({
-      ...cur,
-      defaults: { ...cur.defaults, [key]: Math.round(Number(value)) },
-    })
+    applyControls({ ...cur, adj: nextAdj })
   }
   const resetControl = () => {
     if (!draftRef.current || locked) return
-    applyControls(defaultResetControls(draftRef.current))
+    applyControls(defaultResetControls(draftRef.current, cfg))
   }
 
-  const effectiveMatrix = controls?.matrix_override || preview?.effective?.matrix || draft?.look?.base?.matrix || []
-  const effectiveCoef = controls?.coef8_override || preview?.effective?.model_coef8 || []
   const baseGamma = draft?.look?.base?.gamma96 || []
   const effGamma = preview?.effective?.gamma96 || baseGamma
-
-  const setMatrixCell = (idx, val) => {
-    const cur = controlsRef.current
-    const next = cur.matrix_override
-      ? [...cur.matrix_override]
-      : [...(preview?.effective?.matrix || draft?.look?.base?.matrix || new Array(9).fill(0))]
-    next[idx] = val
-    applyControls({ ...cur, matrix_override: next })
-  }
-  const setCoefCell = (idx, val) => {
-    const cur = controlsRef.current
-    const next = cur.coef8_override
-      ? [...cur.coef8_override]
-      : [...(preview?.effective?.model_coef8 || new Array(8).fill(0))]
-    next[idx] = val
-    applyControls({ ...cur, coef8_override: next })
-  }
 
   const handleMetaField = (key, value) => {
     if (locked) return
@@ -1077,7 +1095,20 @@ function LookTuneWorkspace({ draftId }) {
     try {
       await flushSave()
       await flushMeta()
-      const res = await studioApproveDraft(draftId, { pack_name: packName.trim() })
+      let res
+      try {
+        res = await studioApproveDraft(draftId, { pack_name: packName.trim() })
+      } catch (e) {
+        if (e.code !== 'quality_gate') throw e
+        const ok = await confirm({
+          title: '烘焙质量门禁未通过',
+          message: `${e.message || '烘焙精度未通过'}。仍要强制入库吗？记录中会保留该信息。`,
+          confirmText: '强制入库',
+          danger: true,
+        })
+        if (!ok) return
+        res = await studioApproveDraft(draftId, { pack_name: packName.trim(), force: true })
+      }
       setDraft(res.draft)
       draftRef.current = res.draft
       toast.success(res.duplicate ? '已关联素材库中的同名包' : '已入库到素材库')
@@ -1134,54 +1165,81 @@ function LookTuneWorkspace({ draftId }) {
   const activeSrc = preview?.urls?.[viewMode]
   const qualityWarnings = preview?.quality?.warnings || summary.quality?.warnings || []
 
+  const startScopeDrag = (e) => {
+    if (e.button !== 0) return
+    const panel = scopePanelRef.current
+    const stage = previewStageRef.current
+    if (!panel || !stage) return
+    const pr = panel.getBoundingClientRect()
+    const sr = stage.getBoundingClientRect()
+    const start = {
+      px: e.clientX, py: e.clientY,
+      x: pr.left - sr.left, y: pr.top - sr.top,
+      w: pr.width, h: pr.height, sw: sr.width, sh: sr.height,
+    }
+    setScopePos({ x: start.x, y: start.y })
+    const move = (ev) => {
+      const nx = Math.max(4, Math.min(Math.max(4, start.sw - start.w - 4), start.x + ev.clientX - start.px))
+      const ny = Math.max(4, Math.min(Math.max(4, start.sh - start.h - 4), start.y + ev.clientY - start.py))
+      setScopePos({ x: nx, y: ny })
+    }
+    const up = () => {
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', up)
+    }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', up)
+  }
+
   return (
-    <div className="mx-auto max-w-[1600px] p-3 sm:p-5">
-      <div className="mb-3 flex flex-wrap items-center gap-2">
-        <Link to="/studio/look" className="btn-ghost -ml-2 px-2 py-1 text-[12px]">
-          <IconChevronLeft className="h-4 w-4" />
-          Look 微调
+    <div className="mx-auto flex max-w-[1600px] flex-col p-2 sm:p-3 xl:h-full xl:min-h-0 xl:overflow-hidden">
+      <div className="mb-2 flex flex-none items-center gap-1.5">
+        {onOpenNav ? (
+          <button
+            type="button"
+            onClick={onOpenNav}
+            aria-label="打开导航菜单"
+            className="btn-ghost -ml-1 p-1.5 lg:hidden"
+          >
+            <IconMenu className="h-4 w-4" />
+          </button>
+        ) : null}
+        <Link to="/studio/look" className="btn-ghost -ml-1 shrink-0 px-1.5 py-1 text-[11.5px]">
+          <IconChevronLeft className="h-3.5 w-3.5" />
+          微调
         </Link>
-        <span className="truncate text-[13px] font-semibold text-ink" title={draft.filename}>
+        <span className="min-w-0 truncate text-[12.5px] font-semibold text-ink" title={draft.filename}>
           {meta.look_name || draft.filename}
         </span>
-        <Badge tone="info">{FORMAT_LABEL}</Badge>
-        <Badge tone="default">v{summary.source_version || 1}</Badge>
         <Badge tone={statusInfo.tone}>{statusInfo.label}</Badge>
         {locked ? <Badge tone="good">已锁定</Badge> : null}
-        <div className="ml-auto flex items-center gap-2">
+        <div className="ml-auto flex shrink-0 items-center gap-1.5">
           {!locked ? (
             saveState === 'saving' ? (
-              <span className="inline-flex items-center gap-1.5 text-[11.5px] text-dim">
-                <Spinner className="h-3.5 w-3.5" />
-                保存中…
+              <span className="inline-flex items-center gap-1 text-[10.5px] text-dim">
+                <Spinner className="h-3 w-3" />
+                保存中
               </span>
             ) : saveState === 'saved' ? (
-              <span className="text-[11.5px] text-good">已保存</span>
+              <span className="text-[10.5px] text-good">已保存</span>
             ) : saveState === 'error' ? (
-              <span className="inline-flex items-center gap-1 text-[11.5px] text-bad" title={saveError}>
-                <IconAlert className="h-3.5 w-3.5" />
+              <span className="inline-flex items-center gap-1 text-[10.5px] text-bad" title={saveError}>
+                <IconAlert className="h-3 w-3" />
                 保存失败
               </span>
             ) : null
           ) : null}
-          <button type="button" className="btn px-2.5 py-1.5 text-[12px]" onClick={handleCopy}>
-            <IconCopy className="h-3.5 w-3.5" />
+          <button type="button" className="btn px-2 py-1 text-[11px]" onClick={handleCopy}>
+            <IconCopy className="h-3 w-3" />
             复制草稿
           </button>
         </div>
       </div>
 
-      {locked ? (
-        <Notice tone="good" className="mb-3">
-          该微调草稿已入库封装（包「{pack?.name || draft.result?.pack_name}」），参数已锁定。
-          需要继续调整请点击右上角「复制草稿」生成新草稿。
-        </Notice>
-      ) : null}
-
-      <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_390px]">
-        {/* 左：预览 + 曲线/直方图/来源 */}
-        <div className="min-w-0 space-y-3">
-          <section className="panel overflow-hidden">
+      <div className="grid items-start gap-3 xl:min-h-0 xl:flex-1 xl:grid-cols-[minmax(0,1fr)_410px] xl:items-stretch">
+        {/* 左：主预览工作区（视口高度内铺满，照片按 contain 自适应） */}
+        <div className="flex min-h-0 min-w-0 flex-col xl:h-full">
+          <section className="panel flex min-h-0 flex-1 flex-col overflow-hidden">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-3.5 py-2.5">
               <div className="flex flex-wrap items-center gap-2">
                 <div className="flex items-center gap-1.5">
@@ -1211,6 +1269,13 @@ function LookTuneWorkspace({ draftId }) {
                 </div>
               </div>
               <div className="flex items-center gap-2 text-[11px]">
+                <button
+                  type="button"
+                  className="btn-ghost px-1.5 py-0.5 text-[10.5px]"
+                  onClick={() => setScopeOpen((v) => !v)}
+                >
+                  {scopeOpen ? '隐藏分析' : '显示分析'}
+                </button>
                 {previewLoading ? (
                   <span className="inline-flex items-center gap-1.5 text-accent">
                     <Spinner className="h-3.5 w-3.5" />
@@ -1223,13 +1288,16 @@ function LookTuneWorkspace({ draftId }) {
                 ) : null}
               </div>
             </div>
-            <div className="p-3 sm:p-4">
+            <div className="flex min-h-0 flex-1 flex-col p-3 sm:p-4">
               {previewError ? (
-                <Notice tone="bad" className="mb-3" action={
+                <Notice tone="bad" className="mb-3 flex-none" action={
                   <button
                     type="button"
                     className="btn-ghost shrink-0 px-2 py-1 text-[12px]"
-                    onClick={() => runPreview(controlsRef.current, imageRef.current)}
+                    onClick={() => {
+                      queueFastPreview(controlsRef.current, imageRef.current)
+                      queueFinalPreview(controlsRef.current, imageRef.current)
+                    }}
                   >
                     <IconRefresh className="h-3.5 w-3.5" />
                     重试
@@ -1238,9 +1306,12 @@ function LookTuneWorkspace({ draftId }) {
                   预览失败：{previewError}
                 </Notice>
               ) : null}
-              <div className="relative overflow-hidden rounded-lg border border-line bg-black/75">
+              <div
+                ref={previewStageRef}
+                className="relative aspect-[3/2] w-full min-h-0 overflow-hidden rounded-lg border border-line bg-black/75 xl:aspect-auto xl:flex-1"
+              >
                 {!preview ? (
-                  <div className="flex items-center justify-center" style={{ aspectRatio: '3 / 2' }}>
+                  <div className="flex h-full w-full items-center justify-center">
                     <div className="flex items-center gap-2 text-[12px] text-dim">
                       <Spinner className="h-5 w-5 text-accent" />
                       正在渲染源 Look 与微调后效果…
@@ -1254,12 +1325,13 @@ function LookTuneWorkspace({ draftId }) {
                     afterLabel="微调后 · 机内默认渲染"
                     alt={`${meta.look_name} Look 微调预览`}
                     initial={50}
+                    className="h-full w-full"
                   />
                 ) : (
                   <img
                     src={activeSrc}
                     alt={`${meta.look_name} ${viewMode}`}
-                    className="block h-auto w-full"
+                    className="block h-full w-full object-contain"
                     draggable={false}
                   />
                 )}
@@ -1268,8 +1340,76 @@ function LookTuneWorkspace({ draftId }) {
                     更新中…
                   </span>
                 ) : null}
+
+                {scopeOpen ? (
+                  <div
+                    ref={scopePanelRef}
+                    className="absolute z-20 w-[296px] max-w-[calc(100%-16px)] max-h-[calc(100%-16px)] overflow-y-auto rounded-lg border border-line2 bg-bg/92 shadow-2xl shadow-black/55 backdrop-blur"
+                    style={scopePos ? { left: scopePos.x, top: scopePos.y } : { right: 12, top: 12 }}
+                  >
+                    <div
+                      onPointerDown={startScopeDrag}
+                      className="flex cursor-move touch-none items-center justify-between gap-2 border-b border-line px-2 py-1.5 select-none"
+                    >
+                      <div className="flex items-center gap-1" onPointerDown={(e) => e.stopPropagation()}>
+                        <span className="mr-0.5 text-[10px] font-semibold tracking-wide text-faint">分析</span>
+                        <button
+                          type="button"
+                          onClick={() => setShowHistogram((v) => !v)}
+                          className={cn(
+                            'rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors',
+                            showHistogram ? 'bg-accent/15 text-accent' : 'text-faint hover:bg-panel3 hover:text-ink',
+                          )}
+                        >
+                          直方图
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowGamma((v) => !v)}
+                          className={cn(
+                            'rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors',
+                            showGamma ? 'bg-accent/15 text-accent' : 'text-faint hover:bg-panel3 hover:text-ink',
+                          )}
+                        >
+                          gamma
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        aria-label="隐藏分析"
+                        title="隐藏分析"
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={() => setScopeOpen(false)}
+                        className="rounded px-1 text-[12px] leading-none text-faint hover:bg-panel3 hover:text-ink"
+                      >
+                        ×
+                      </button>
+                    </div>
+                    <div className="space-y-1.5 p-1.5">
+                      {showHistogram ? (
+                        <Histogram histogram={preview?.histogram} height={86} />
+                      ) : null}
+                      {showGamma ? (
+                        <CurveChart
+                          curve={effGamma.map((v) => Number(v) / 1023)}
+                          compareCurve={baseGamma.map((v) => Number(v) / 1023)}
+                          title="gamma96 色调曲线"
+                          subtitle="96 点 10-bit"
+                          primaryLabel="微调后"
+                          compareLabel="源 Look"
+                          height={112}
+                        />
+                      ) : null}
+                      {!showHistogram && !showGamma ? (
+                        <div className="py-3 text-center text-[10.5px] text-faint">
+                          点击上方开关显示直方图或 gamma
+                        </div>
+                      ) : null}
+                    </div>
+                  </div>
+                ) : null}
               </div>
-              <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-faint">
+              <div className="mt-2 flex flex-none flex-wrap items-center justify-between gap-2 text-[11px] text-faint">
                 <span>
                   {originLine(summary, origin)}
                   {' '}· 源 Look <span className="font-mono text-dim">{summary.look_id || '-'}</span>
@@ -1282,63 +1422,32 @@ function LookTuneWorkspace({ draftId }) {
             </div>
           </section>
 
-          <div className="grid items-start gap-3 lg:grid-cols-2">
-            <section className="panel p-4">
-              <CurveChart
-                curve={effGamma.map((v) => Number(v) / 1023)}
-                compareCurve={baseGamma.map((v) => Number(v) / 1023)}
-                title="gamma96 色调曲线"
-                subtitle="96 点 10-bit · 直接写回 Look"
-                primaryLabel="微调后"
-                compareLabel="源 Look"
-                xLabel="矩阵后线性输入 0 → 1"
-              />
-              <p className="mt-2 text-[11px] leading-relaxed text-faint">
-                曲线图显示 gamma96 的生效结果（含影调滑杆与 RGB 主曲线映射）；所有改动都直接写入机内条目。
-              </p>
-            </section>
-
-            <section className="panel p-4">
-              <div className="mb-2 flex items-center justify-between gap-2">
-                <span className="text-[13px] font-semibold text-ink">直方图与质量</span>
-                {preview?.quality?.level ? (
-                  <Badge tone={qualityWarnings.length ? 'warn' : 'good'}>
-                    {qualityWarnings.length ? '提示' : '通过'}
-                  </Badge>
-                ) : null}
-              </div>
-              <Histogram histogram={preview?.histogram} />
-              <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-[10.5px] text-faint">
-                <span>
-                  网格顶轨 {preview?.quality?.stats?.grid_rails ?? summary.quality?.stats?.grid_rails ?? 0}
-                  /{preview?.quality?.stats?.grid_total ?? 1215}
-                </span>
-                <span>网格：{summary.grid_enabled ? '启用（源 Look 保留）' : '未启用'}</span>
-                {preview?.effective?.defaults ? (
-                  <span>强度 {Number(preview.effective.defaults.strength10) / 10}</span>
-                ) : null}
-              </div>
-              {qualityWarnings.length ? (
-                <div className="mt-2 space-y-1">
-                  {qualityWarnings.map((w) => (
-                    <Notice key={`${w.key}-${w.detail}`} tone="warn">
-                      {w.label}：{w.detail}
-                    </Notice>
-                  ))}
-                </div>
-              ) : null}
-            </section>
-          </div>
         </div>
 
-        {/* 右：专业参数面板 */}
-        <div className="min-w-0 space-y-3">
-          <section className="panel p-4">
+        {/* 右：独立滚动的专业调参栏 */}
+        <div className="flex min-h-0 min-w-0 flex-col xl:h-full">
+          <div className="min-h-0 flex-1 space-y-3 xl:overflow-y-auto xl:pr-0.5">
+            {locked ? (
+              <Notice tone="good">
+                该微调草稿已入库封装（包「{pack?.name || draft.result?.pack_name}」），参数已锁定。
+                需要继续调整请点击顶部「复制草稿」生成新草稿。
+              </Notice>
+            ) : null}
+            {qualityWarnings.length ? (
+              <div className="space-y-1">
+                {qualityWarnings.map((w) => (
+                  <Notice key={`${w.key}-${w.detail}`} tone={w.severity === 'error' ? 'bad' : 'warn'}>
+                    {w.label}：{w.detail}
+                  </Notice>
+                ))}
+              </div>
+            ) : null}
+            <section className="panel p-4">
             <div className="mb-3 flex items-center justify-between gap-2">
               <div>
                 <div className="text-[13px] font-semibold text-ink">专业微调</div>
                 <div className="mt-0.5 text-[11px] text-faint">
-                  与预调节同款影调 / 曲线 / 色彩控件；确定性映射到 Look 原生字段
+                  与预调节同款影调 / 曲线 / 色彩 / 颜色混合 / 分离色调控件；完整烘焙进机内 Look
                 </div>
               </div>
               <button
@@ -1352,18 +1461,17 @@ function LookTuneWorkspace({ draftId }) {
               </button>
             </div>
             <Notice tone="info" className="mb-3">
-              曝光/色温/色调/自然饱和度/饱和度/色相写入 3×3 matrix；对比/高光/阴影/白色/黑色/褪色与 RGB 主曲线写入 gamma96。
-              HSL 颜色混合与分离色调要改 405 网格或拟合，不在本路径提供。
+              所有专业参数（含 HSL、分离色调、分通道 R/G/B 曲线）都会由烘焙模型写进 405 网格残差，在合法范围内联合细化 matrix / gamma96 / coef8，保留源 Look 的 defaults 与整体风格；预览直接渲染烘焙后的 Look，与机内导出一致。
             </Notice>
-            {lookDefs.length ? (
+            {cfg?.pre_adjust_defs?.length ? (
               <PreAdjustPanel
-                defs={lookDefs}
-                groups={lookGroups}
-                channels={cfg?.hsl_channels || []}
-                curveChannels={lookCurveChannels}
+                defs={cfg.pre_adjust_defs}
+                groups={cfg.pre_adjust_groups || []}
+                channels={cfg.hsl_channels || []}
+                curveChannels={cfg.curve_channels || []}
                 histogram={preview?.histogram}
-                value={controls.grade || DEFAULT_GRADE}
-                onChange={patchGrade}
+                value={controls.adj || makeDefaultAdj(cfg)}
+                onChange={patchAdj}
                 disabled={locked}
                 strengthLabel="强度（微调效果与源 Look 混合）"
               />
@@ -1376,116 +1484,46 @@ function LookTuneWorkspace({ draftId }) {
           </section>
 
           <section className="panel space-y-2 p-4">
-            <div className="text-[13px] font-semibold text-ink">高级：Look 原生字段</div>
-            <p className="text-[10.5px] leading-relaxed text-faint">
-              日常调色用上方专业微调即可；这里是直接写进机内条目的原始字段，手动修改会覆盖对应的映射值。
-            </p>
-
-            <details className="group border-t border-line pt-2">
-              <summary className="flex cursor-pointer list-none items-center justify-between gap-2">
-                <span className="text-[12.5px] font-semibold text-ink">机内默认参数（defaults）</span>
-                <span className="text-[10.5px] text-faint">写入 Look entry</span>
-              </summary>
-              <div className="mt-3 space-y-3">
-                {ADJUST_DEFS.map((d) => (
-                  <SliderRow
-                    key={d.key}
-                    label={d.label}
-                    value={controls.defaults?.[d.key] ?? 0}
-                    min={d.min}
-                    max={d.max}
-                    step={d.step}
-                    display={fmtAdjustValue(d.key, controls.defaults?.[d.key] ?? 0)}
-                    disabled={locked}
-                    onChange={(v) => patchDefaults(d.key, v)}
-                    onReset={controls.defaults?.[d.key] === (d.key === 'strength10' ? 10 : 0)
-                      ? undefined
-                      : () => patchDefaults(d.key, d.key === 'strength10' ? 10 : 0)}
-                  />
-                ))}
-                <p className="text-[10.5px] leading-relaxed text-faint">
-                  相机原生默认微调项（强度 1–10、反差/高光/阴影/饱和 -9..9、褪色 0..9），导出后机内默认即按此显示。
-                </p>
-              </div>
-            </details>
-
-            <details className="group border-t border-line pt-2">
-              <summary className="flex cursor-pointer list-none items-center justify-between gap-2">
-                <span className="flex items-center gap-2 text-[12.5px] font-semibold text-ink">
-                  色彩矩阵 3×3（q10）
-                  {controls.matrix_override ? <Badge tone="warn">手动覆盖</Badge> : <Badge tone="default">映射自动</Badge>}
-                </span>
-                <button
-                  type="button"
-                  className="btn-ghost px-1.5 py-0.5 text-[11px]"
-                  onClick={(e) => {
-                    e.preventDefault()
-                    applyControls({ ...controlsRef.current, matrix_override: null })
-                  }}
-                  disabled={locked || !controls.matrix_override}
-                >
-                  恢复自动
-                </button>
-              </summary>
-              <div className="mt-3 space-y-2">
-                <div className="grid grid-cols-3 gap-1.5">
-                  {Array.from({ length: 9 }).map((_, idx) => (
-                    <CellNumber
-                      key={idx}
-                      value={effectiveMatrix[idx] ?? 0}
-                      min={-4096}
-                      max={4096}
-                      disabled={locked}
-                      onChange={(v) => setMatrixCell(idx, v)}
-                    />
-                  ))}
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[13px] font-semibold text-ink">色彩烘焙模型</span>
+              {preview?.bake?.identity ? <Badge tone="default">未调节</Badge> : null}
+              {preview?.bake && !preview.bake.identity ? (
+                <Badge tone={
+                  preview.bake.metrics?.de00_mean > 3.0 || preview.bake.metrics?.de00_p95 > 8.0
+                    ? 'bad' : 'info'
+                }>
+                  {preview.bake.candidate === 'display-map' ? '显示域映射 + 网格' : '源 Look + 网格'}
+                  {preview.bake.fast ? ' · 快速预览' : ''}
+                  {preview.bake.refined ? ' · 联合细化' : ''}
+                </Badge>
+              ) : null}
+            </div>
+            {preview?.bake?.identity ? (
+              <Notice tone="good">当前未调节，直接保持源 Look 原配方（零误差）。</Notice>
+            ) : preview?.bake?.metrics ? (
+              <>
+                <div className="grid grid-cols-3 gap-2 text-center">
+                  <div className="rounded-lg border border-line bg-bg/40 px-2 py-2">
+                    <div className="font-mono text-[15px] text-ink">{Number(preview.bake.metrics.de00_mean).toFixed(2)}</div>
+                    <div className="text-[10px] text-faint">ΔE00 均值</div>
+                  </div>
+                  <div className="rounded-lg border border-line bg-bg/40 px-2 py-2">
+                    <div className="font-mono text-[15px] text-ink">{Number(preview.bake.metrics.de00_p95).toFixed(2)}</div>
+                    <div className="text-[10px] text-faint">P95</div>
+                  </div>
+                  <div className="rounded-lg border border-line bg-bg/40 px-2 py-2">
+                    <div className="font-mono text-[15px] text-ink">{Number(preview.bake.grid_rail_pct ?? 0).toFixed(1)}%</div>
+                    <div className="text-[10px] text-faint">网格顶轨</div>
+                  </div>
                 </div>
                 <p className="text-[10.5px] leading-relaxed text-faint">
-                  手动矩阵优先于影调/色彩映射；修改曝光、色温、色调、饱和度或色相会自动清除手动覆盖。
-                  数值范围 -4096..4096（1024 = 1.0）。
+                  全色域验证集（合成色立体 + 内置 RAW 像素，含极端合成色）：对比“源 Look + 预调节目标”与“烘焙后机内渲染”，并联合细化 matrix/gamma96/coef8 + 405 网格。
+                  均值 ≤1.5 / P95 ≤4.0 且顶轨 &lt;10% 为通过；超出会给出提示或入库阻断（可强制）。
                 </p>
-              </div>
-            </details>
-
-            <details className="group border-t border-line pt-2">
-              <summary className="flex cursor-pointer list-none items-center justify-between gap-2">
-                <span className="flex items-center gap-2 text-[12.5px] font-semibold text-ink">
-                  色度系数 coef8（模型域）
-                  {controls.coef8_override ? <Badge tone="warn">手动覆盖</Badge> : <Badge tone="default">原 Look</Badge>}
-                </span>
-                <button
-                  type="button"
-                  className="btn-ghost px-1.5 py-0.5 text-[11px]"
-                  onClick={(e) => {
-                    e.preventDefault()
-                    applyControls({ ...controlsRef.current, coef8_override: null })
-                  }}
-                  disabled={locked || !controls.coef8_override}
-                >
-                  恢复原值
-                </button>
-              </summary>
-              <div className="mt-3 space-y-2">
-                <div className="grid grid-cols-4 gap-1.5">
-                  {effectiveCoef.map((val, idx) => (
-                    <div key={idx} className="space-y-0.5">
-                      <div className="text-[10px] text-faint">{COEF_LABELS[idx]}</div>
-                      <CellNumber
-                        value={val}
-                        min={-16384}
-                        max={16384}
-                        disabled={locked}
-                        onChange={(v) => setCoefCell(idx, v)}
-                      />
-                    </div>
-                  ))}
-                </div>
-                <p className="text-[10.5px] leading-relaxed text-faint">
-                  前 4 项为有符号剪切、后 4 项为增益；修改会写回 coef24 基准值并保留源 Look 的
-                  delta 组，最终需通过机内设备域校验，越界时预览/保存会报错。
-                </p>
-              </div>
-            </details>
+              </>
+            ) : (
+              <p className="text-[11px] text-faint">修改任意参数后自动建立烘焙模型并更新精度指标。</p>
+            )}
           </section>
 
           <section className="panel space-y-2.5 p-4">
@@ -1619,6 +1657,7 @@ function LookTuneWorkspace({ draftId }) {
               </>
             )}
           </section>
+          </div>
         </div>
       </div>
     </div>

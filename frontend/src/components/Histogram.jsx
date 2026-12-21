@@ -20,7 +20,7 @@ const CHANNELS = [
 ]
 
 /** 成片直方图：RGB 通道叠加 + 亮度曲线，并提示明显的高光 / 阴影裁切。 */
-export default function Histogram({ histogram, className, height = 84 }) {
+export default function Histogram({ histogram, className, height = 84, compact = false }) {
   const W = 300
   const H = 88
   const bins = histogram?.bins || 64
@@ -28,9 +28,9 @@ export default function Histogram({ histogram, className, height = 84 }) {
   const clipLow = Number(histogram?.clip_shadow || 0) * 100
 
   return (
-    <div className={cn('rounded-lg border border-line bg-bg/50 p-2', className)}>
-      <div className="mb-1 flex items-center justify-between gap-2 text-[10.5px]">
-        <span className="font-medium text-dim">直方图 · 当前效果</span>
+    <div className={cn('rounded-lg border border-line bg-bg/50', compact ? 'p-1.5' : 'p-2', className)}>
+      <div className={cn('flex items-center justify-between gap-2', compact ? 'mb-1 text-[9.5px]' : 'mb-1 text-[10.5px]')}>
+        <span className="font-medium text-dim">{compact ? '直方图' : '直方图 · 当前效果'}</span>
         {histogram ? (
           <span className="flex items-center gap-2 text-faint">
             {clipLow >= 0.1 ? (
@@ -39,7 +39,7 @@ export default function Histogram({ histogram, className, height = 84 }) {
             {clipHigh >= 0.1 ? (
               <span className="text-warn">高光裁切 {clipHigh.toFixed(1)}%</span>
             ) : null}
-            <span className="font-mono">0–255</span>
+            {!compact ? <span className="font-mono">0–255</span> : null}
           </span>
         ) : (
           <span className="font-mono text-faint">等待预览…</span>

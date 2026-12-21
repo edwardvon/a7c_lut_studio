@@ -390,7 +390,8 @@ class StudioPreviewService:
 
     def render_look(self, draft_id: str, draft: dict, base_recipe: dict, recipe: dict,
                     builtin_id: str | None = None,
-                    frame_assets: dict | None = None) -> dict:
+                    frame_assets: dict | None = None,
+                    bake_info: dict | None = None) -> dict:
         """已有 Look 微调预览：before=源 Look，after=微调后 Look，均走机内前向模型。"""
         from . import look_edit as LE
         if frame_assets is not None:
@@ -465,6 +466,18 @@ class StudioPreviewService:
             while len(self._results) > RESULT_CACHE_MAX:
                 self._results.popitem(last=False)
         elapsed = int(round((time.time() - t0) * 1000))
+        quality = LE.look_quality(recipe)
+        if bake_info:
+            bq = bake_info.get("quality") or {}
+            warnings = list(bq.get("warnings") or []) + list(quality.get("warnings") or [])
+            if any(w.get("severity") == "error" for w in warnings):
+                quality["level"] = "error"
+            elif warnings:
+                quality["level"] = "warn"
+            else:
+                quality["level"] = "ok"
+            quality["warnings"] = warnings
+            quality["stats"] = {**quality.get("stats", {}), **(bq.get("stats") or {})}
         return {
             "preview_id": pid,
             "image_id": image_id,
@@ -474,7 +487,8 @@ class StudioPreviewService:
             "elapsed_ms": elapsed,
             "histogram": _histogram(after_u8),
             "effective": LE.effective_payload(recipe),
-            "quality": LE.look_quality(recipe),
+            "quality": quality,
+            "bake": bake_info or {},
             "urls": {
                 "before": f"/api/studio/preview/{pid}/before",
                 "after": f"/api/studio/preview/{pid}/after",

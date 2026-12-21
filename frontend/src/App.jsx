@@ -34,6 +34,7 @@ function Shell() {
   const toast = useToast()
   const location = useLocation()
   const [navOpen, setNavOpen] = useState(false)
+  const fullBleedLook = location.pathname.startsWith('/studio/look/')
 
   // 路由切换时自动收起移动端抽屉
   useEffect(() => {
@@ -54,14 +55,14 @@ function Shell() {
       <Sidebar navOpen={navOpen} onCloseMobile={() => setNavOpen(false)} />
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <TopBar onOpenNav={() => setNavOpen(true)} />
+        {!fullBleedLook ? <TopBar onOpenNav={() => setNavOpen(true)} /> : null}
         <main className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto">
           <Routes>
             <Route path="/" element={<Navigate to="/preview" replace />} />
             <Route path="/preview" element={<PreviewPage />} />
             <Route path="/studio" element={<StudioPage />} />
             <Route path="/studio/look" element={<LookTunePage />} />
-            <Route path="/studio/look/:draftId" element={<LookTunePage />} />
+            <Route path="/studio/look/:draftId" element={<LookTunePage onOpenNav={() => setNavOpen(true)} />} />
             <Route path="/camera" element={<CameraPage />} />
             <Route path="/library" element={<LibraryPage />} />
             <Route path="/build" element={<BuildPage />} />
