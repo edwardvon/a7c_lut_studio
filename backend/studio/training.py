@@ -40,6 +40,8 @@ from .pre_adjust import apply_pre_adjust, is_identity
 
 PROPHOTO_GAMMA = 1.8
 RAW_WHITE = 4096.0 / 16383.0
+DCP_TARGET_SAT = 0.78
+DISPLAY_LUMA = np.array([0.2126, 0.7152, 0.0722], dtype=np.float64)
 NEUTRAL_DEFAULTS = {
     "contrast": 0, "highlights": 0, "shadows": 0,
     "saturation": 0, "fade": 0, "strength10": 10,
@@ -63,7 +65,59 @@ class TrainingConfigError(TrainingError):
 
 # ---------------------------------------------------------------- 本地配置
 
-def load_training_params() -> dict:
+ADVANCED_OVERRIDE_KEYS = ("fit_matrix", "fit_gamma", "polish_rounds", "dcp_target_sat")
+
+
+def normalize_training_overrides(raw) -> dict:
+    """校验单次训练的高级参数覆盖（仅允许不影响本地私有常量的少量开关）。"""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise TrainingError("高级参数必须是对象")
+    unknown = set(raw) - set(ADVANCED_OVERRIDE_KEYS)
+    if unknown:
+        raise TrainingError(f"不支持的高级参数：{', '.join(sorted(unknown))}")
+    out: dict = {}
+    for key in ("fit_matrix", "fit_gamma"):
+        if key in raw:
+            if not isinstance(raw[key], bool):
+                raise TrainingError(f"{key} 必须是布尔值")
+            out[key] = raw[key]
+    if "polish_rounds" in raw:
+        val = raw["polish_rounds"]
+        if isinstance(val, bool):
+            raise TrainingError("polish_rounds 必须是 0..3 的整数")
+        try:
+            rounds = int(val)
+        except (TypeError, ValueError) as exc:
+            raise TrainingError("polish_rounds 必须是 0..3 的整数") from exc
+        if rounds < 0 or rounds > 3:
+            raise TrainingError("polish_rounds 需在 0..3")
+        out["polish_rounds"] = rounds
+    if "dcp_target_sat" in raw:
+        val = raw["dcp_target_sat"]
+        if isinstance(val, bool):
+            raise TrainingError("dcp_target_sat 必须是数值")
+        try:
+            sat = float(val)
+        except (TypeError, ValueError) as exc:
+            raise TrainingError("dcp_target_sat 必须是数值") from exc
+        if not (0.0 <= sat <= 2.0):
+            raise TrainingError("dcp_target_sat 需在 0..2")
+        out["dcp_target_sat"] = sat
+    return out
+
+
+def apply_training_overrides(params: dict, overrides: dict | None) -> dict:
+    clean = normalize_training_overrides(overrides)
+    if not clean:
+        return params
+    merged = dict(params)
+    merged.update(clean)
+    return merged
+
+
+def load_training_params(overrides: dict | None = None) -> dict:
     path = C.training_params_path()
     if not path.is_file():
         raise TrainingConfigError(
@@ -105,6 +159,8 @@ def load_training_params() -> dict:
             "f_scale": float(data.get("f_scale", 2.5)),
             "matrix_band": [float(v) for v in data.get("matrix_band", [900, 1215])],
             "matrix_prior_weight": float(data.get("matrix_prior_weight", 7.0)),
+            "dcp_target_sat": float(data.get("dcp_target_sat", 0.78)),
+            "dcp_tone": str(data.get("dcp_tone", "color-only")),
         }
     except (TypeError, ValueError) as exc:
         raise TrainingConfigError(f"训练关键参数非法：{exc}") from exc
@@ -114,7 +170,13 @@ def load_training_params() -> dict:
         raise TrainingConfigError("coef_gain 必须是 [下限, 上限]")
     if len(out["matrix_band"]) != 2:
         raise TrainingConfigError("matrix_band 必须是 [下限, 上限]")
+    if not (0.0 <= out["dcp_target_sat"] <= 2.0):
+        raise TrainingConfigError("dcp_target_sat 超出合理范围")
+    if out["dcp_tone"] != "color-only":
+        raise TrainingConfigError("v17 对齐要求 dcp_tone=color-only")
     F._validate_grid_model(out["grid_model"])
+    if overrides:
+        out = apply_training_overrides(out, overrides)
     return out
 
 
@@ -189,6 +251,44 @@ def frame_cache_paths(item: dict, max_side: int = 1100, scale: int = 4) -> tuple
             cache_dir / f"{prefix}_{path.stem}_{key}_preview.png")
 
 
+def frame_edit_path(item: dict, max_side: int = 1100, scale: int = 4) -> Path:
+    """相机 Edit 渲染缓存（显示域 14-bit uint16，形状与 raw_linear 对齐）。"""
+    npz_path, _png = frame_cache_paths(item, max_side, scale)
+    return npz_path.with_name(npz_path.stem + "_edit14.npy")
+
+
+def ensure_frame_edit(frame_id: str, max_side: int = 1100, scale: int = 4) -> Path:
+    """确保帧的相机 Edit 渲染缓存存在（v17 DCP 目标口径：Edit → color-only）。"""
+    item = resolve_frame(frame_id)
+    path = item["path"]
+    edit_path = frame_edit_path(item, max_side, scale)
+    if edit_path.is_file():
+        return edit_path
+    with _FRAME_ASSET_LOCK:
+        if edit_path.is_file():
+            return edit_path
+        try:
+            data = path.read_bytes()
+            R.decode_arw_base_linear(data, max_side=max_side, scale=scale,
+                                     edit_cache=edit_path)
+        except R.ArwUnavailable as exc:
+            raise TrainingError(f"Edit 渲染缓存生成失败（{item['filename']}）：{exc}") from exc
+        except Exception as exc:
+            raise TrainingError(f"Edit 渲染缓存生成失败（{item['filename']}）：{exc}") from exc
+        if not edit_path.is_file():
+            raise TrainingError(f"Edit 渲染缓存未生成（{item['filename']}）")
+    return edit_path
+
+
+def load_frame_edit(frame_id: str, max_side: int = 1100, scale: int = 4) -> np.ndarray:
+    """读取相机 Edit 渲染（显示域 sRGB 0..1，float32，(H,W,3)）。"""
+    p = ensure_frame_edit(frame_id, max_side, scale)
+    arr = np.asarray(np.load(str(p)), dtype=np.float32)
+    if arr.ndim != 3 or arr.shape[2] != 3:
+        raise TrainingError("Edit 渲染缓存形状异常")
+    return np.clip(arr / np.float32(16383.0), 0.0, 1.0)
+
+
 def load_frame_linear(frame_id: str, max_side: int = 1100, scale: int = 4) -> np.ndarray:
     """读取/解码训练帧的相机线性数组（float32 归一化到 0..1 附近）。"""
     item = resolve_frame(frame_id)
@@ -247,10 +347,23 @@ def ensure_frame_assets(frame_id: str, max_side: int = 1100, scale: int = 4) -> 
 
 # ---------------------------------------------------------------- 目标流水线
 
-class TargetPipeline:
-    """与 studio.preview 一致的目标滤镜 + 预调烘焙实现（作用于像素数组）。"""
+def edit_proxy_from_lin(lin01: np.ndarray) -> np.ndarray:
+    """用 Standard 基座近似相机 Edit 渲染（仅用于中性轴曲线等无真实 ARW 场景）。"""
+    flat = np.asarray(lin01, dtype=np.float64).reshape(-1, 3)
+    out = R._render_base(flat, R._stock_look(), NEUTRAL_ADJUST, (len(flat), 1, 3))
+    return out.reshape(-1, 3).astype(np.float64) / 255.0
 
-    def __init__(self, draft: dict, folder: Path, raw_white: float = RAW_WHITE):
+
+class TargetPipeline:
+    """与 studio.preview 一致的目标滤镜 + 预调烘焙实现（作用于像素数组）。
+
+    DCP 对齐 v17 管线：相机 Edit 渲染 → linear sRGB → linear ProPhoto(D50)
+    → portable look（color-only，跳过 ProfileToneCurve，忽略 ColorMatrix）
+    → 饱和度缩放（默认 0.78）→ 预调烘焙。
+    """
+
+    def __init__(self, draft: dict, folder: Path, raw_white: float = RAW_WHITE,
+                 dcp_target_sat: float = DCP_TARGET_SAT):
         source = draft.get("source") or {}
         self.fmt = source.get("format")
         self.filename = source.get("filename") or ""
@@ -258,6 +371,7 @@ class TargetPipeline:
         self.adj = C.normalize_pre_adjust(draft.get("pre_adjust") or {})
         self.identity_pre = is_identity(self.adj)
         self.raw_white = float(raw_white)
+        self.dcp_target_sat = float(dcp_target_sat)
         src_path = Path(folder) / (source.get("stored_name") or f"source.{self.fmt}")
         if not src_path.is_file():
             raise TrainingError("草稿源文件缺失")
@@ -275,7 +389,8 @@ class TargetPipeline:
         except Exception as exc:
             raise TrainingError(f"目标滤镜加载失败：{exc}") from exc
 
-    def render(self, lin01: np.ndarray, s2: np.ndarray) -> np.ndarray:
+    def render(self, lin01: np.ndarray, s2: np.ndarray,
+               edit01: np.ndarray | None = None) -> np.ndarray:
         lin = np.asarray(lin01, dtype=np.float64).reshape(-1, 3)
         disp = np.asarray(s2, dtype=np.float64).reshape(-1, 3)
         if self.fmt == "cube":
@@ -294,13 +409,24 @@ class TargetPipeline:
             else:
                 out = PV.apply_cube_chunked(disp, size, dmin, dmax, table)
         else:
-            camera01 = np.clip(lin / self.raw_white, 0.0, 1.0)
-            out = self._profile.render_camera(
-                camera01, use_color_matrix=False, apply_tone=True)
+            if edit01 is None:
+                edit01 = edit_proxy_from_lin(lin)
+            edit = np.asarray(edit01, dtype=np.float64).reshape(-1, 3)
+            pro = srgb_decode(edit) @ SRGB_TO_PROPHOTO.T
+            out = self._profile.render(
+                pro, ev=-self._profile.baseline_exposure_offset,
+                apply_tone=False)
+            out = np.asarray(out, dtype=np.float64).reshape(-1, 3)
+            out = np.clip(out, 0.0, 1.0)
+            if abs(self.dcp_target_sat - 1.0) > 1e-9:
+                y = out @ DISPLAY_LUMA
+                out = np.clip(y[:, None] + (out - y[:, None]) * self.dcp_target_sat,
+                              0.0, 1.0)
         return np.clip(np.asarray(out, dtype=np.float64), 0.0, 1.0)
 
-    def target(self, lin01: np.ndarray, s2: np.ndarray) -> np.ndarray:
-        out = self.render(lin01, s2)
+    def target(self, lin01: np.ndarray, s2: np.ndarray,
+               edit01: np.ndarray | None = None) -> np.ndarray:
+        out = self.render(lin01, s2, edit01)
         if not self.identity_pre:
             out = apply_pre_adjust(out.reshape(-1, 3), self.adj).reshape(out.shape)
         return np.clip(out, 0.0, 1.0)
@@ -349,7 +475,8 @@ _DISPLAY_LUMA = np.array([0.2126, 0.7152, 0.0722], dtype=np.float64)
 
 
 def compute_review_curves(draft: dict, folder: Path, params_out: dict,
-                          grid_model: str = "nonlinear", points: int = 96) -> dict:
+                          grid_model: str = "nonlinear", points: int = 96,
+                          dcp_target_sat: float | None = None) -> dict:
     """结果页曲线：横轴为 Standard 渲染参考亮度（0→1），纵轴为最终显示域响应。
 
     先按 Standard 基座的中性响应反查相机线性输入，使横轴均匀铺满 0..1
@@ -367,8 +494,11 @@ def compute_review_curves(draft: dict, folder: Path, params_out: dict,
     xs_lin = np.interp(xs_ref, xp, fp)
     lin = np.repeat(xs_lin[:, None], 3, axis=1)
     s2 = F.stage2(lin, base["matrix_q10"], base["gamma96"])
-    pipeline = TargetPipeline(draft, folder, RAW_WHITE)
-    target = pipeline.target(lin, s2)
+    pipeline = TargetPipeline(
+        draft, folder, RAW_WHITE,
+        dcp_target_sat=DCP_TARGET_SAT if dcp_target_sat is None else float(dcp_target_sat))
+    target = pipeline.target(
+        lin, s2, edit_proxy_from_lin(lin) if pipeline.fmt == "dcp" else None)
     pre = F.student_prefix(lin, params_out["matrix"], params_out["gamma96"],
                            params_out["coef8"])
     if params_out.get("grid_enabled") and params_out.get("grid_1620"):
@@ -521,7 +651,14 @@ def train_quick(draft: dict, folder: Path, progress) -> dict:
         idx = rng.choice(len(flat), size=n, replace=False)
         eval_lin = flat[idx]
         s2 = F.stage2(eval_lin, base_pack["matrix_q10"], base_pack["gamma96"])
-        eval_target = pipeline.target(eval_lin, s2)
+        eval_edit = None
+        if pipeline.fmt == "dcp":
+            try:
+                eval_arr = load_frame_edit(eval_frame["id"])
+                eval_edit = np.asarray(eval_arr, dtype=np.float64).reshape(-1, 3)[idx]
+            except TrainingError:
+                eval_edit = edit_proxy_from_lin(eval_lin)
+        eval_target = pipeline.target(eval_lin, s2, eval_edit)
         eval_pre = F.student_prefix(
             eval_lin, params_out["matrix"], params_out["gamma96"], params_out["coef8"])
         eval_post = F.apply_grid(eval_pre, grid, "nonlinear")
@@ -574,18 +711,23 @@ def _pick_eval_builtin() -> dict | None:
 
 # ---------------------------------------------------------------- 精训
 
-def train_precise(draft: dict, folder: Path, frame_ids: list[str], progress) -> dict:
-    params = load_training_params()
+def train_precise(draft: dict, folder: Path, frame_ids: list[str], progress,
+                  params: dict | None = None) -> dict:
+    params = params or load_training_params()
     base_pack = load_base_pack()
     bounds = coef_bounds(params)
     limits = grid_limits_array(params["grid_limits"])
     source = draft.get("source") or {}
-    pipeline = TargetPipeline(draft, folder, params["raw_white"])
+    pipeline = TargetPipeline(
+        draft, folder, params["raw_white"],
+        dcp_target_sat=float(params.get("dcp_target_sat", DCP_TARGET_SAT)))
+    need_edit = pipeline.fmt == "dcp"
     base_matrix = base_pack["matrix_q10"]
     base_gamma = base_pack["gamma96"]
 
     progress("加载训练帧", 8, f"共 {len(frame_ids)} 张")
     lins, labels, frame_infos = [], [], []
+    edit_lins: list[np.ndarray] = []
     rng = np.random.default_rng(params["sample_seed"])
     for gi, fid in enumerate(frame_ids):
         arr = load_frame_linear(fid)
@@ -593,6 +735,11 @@ def train_precise(draft: dict, folder: Path, frame_ids: list[str], progress) -> 
         n = min(int(params["pixels_per_frame"]), len(flat))
         idx = rng.choice(len(flat), size=n, replace=False)
         lins.append(flat[idx])
+        if need_edit:
+            edit_arr = load_frame_edit(fid)
+            if edit_arr.shape[:2] != arr.shape[:2]:
+                raise TrainingError(f"Edit 渲染缓存与原始帧尺寸不一致（{fid}）")
+            edit_lins.append(np.asarray(edit_arr, dtype=np.float64).reshape(-1, 3)[idx])
         labels.append(np.full(n, gi, dtype=np.int64))
         item = resolve_frame(fid)
         frame_infos.append({
@@ -604,9 +751,12 @@ def train_precise(draft: dict, folder: Path, frame_ids: list[str], progress) -> 
     lin = np.concatenate(lins, axis=0)
     labels = np.concatenate(labels)
     del lins
+    lin_edit = np.concatenate(edit_lins, axis=0) if edit_lins else None
+    del edit_lins
     progress("求值训练目标（含预调）", 38, f"{len(lin)} 采样像素")
     s2 = F.stage2(lin, base_matrix, base_gamma)
-    target = pipeline.target(lin, s2)
+    target = pipeline.target(lin, s2, lin_edit)
+    del lin_edit
     progress("划分场景组", 46, "整帧划分 train / dev / test")
     splits = split_groups(
         labels, train_frac=params["split_train_frac"], dev_frac=params["split_dev_frac"],
@@ -804,7 +954,10 @@ def build_compare_images(draft: dict, folder: Path, stage_dir: Path, result: dic
     if not chosen:
         return []
     base_pack = load_base_pack()
-    pipeline = TargetPipeline(draft, folder, params["raw_white"])
+    pipeline = TargetPipeline(
+        draft, folder, params["raw_white"],
+        dcp_target_sat=float(params.get("dcp_target_sat", DCP_TARGET_SAT)))
+    need_edit = pipeline.fmt == "dcp"
     params_out = result["params_out"]
     look = {
         "matrix": params_out["matrix"],
@@ -827,7 +980,13 @@ def build_compare_images(draft: dict, folder: Path, stage_dir: Path, result: dic
             h, w = arr.shape[:2]
             lin = np.asarray(arr, dtype=np.float64).reshape(-1, 3)
             s2 = F.stage2(lin, base_pack["matrix_q10"], base_pack["gamma96"])
-            target = pipeline.target(lin, s2)
+            edit_flat = None
+            if need_edit:
+                edit_arr = load_frame_edit(fid)
+                if edit_arr.shape[:2] != (h, w):
+                    raise TrainingError(f"Edit 渲染缓存与原始帧尺寸不一致（{fid}）")
+                edit_flat = np.asarray(edit_arr, dtype=np.float64).reshape(-1, 3)
+            target = pipeline.target(lin, s2, edit_flat)
             target_u8 = np.clip(target.reshape(h, w, 3) * 255.0 + 0.5, 0, 255).astype(np.uint8)
             fitted_u8 = R._render_base(lin, look, NEUTRAL_ADJUST, (h, w, 3))
             diff_u8 = np.clip(
@@ -863,6 +1022,97 @@ def build_compare_images(draft: dict, folder: Path, stage_dir: Path, result: dic
     return frames
 
 
+# ---------------------------------------------------------------- 质量门禁
+
+def evaluate_quality(result: dict, params: dict | None = None) -> dict:
+    """结果质量门禁：重放、网格触轨、coef 触界、ΔE00 劣化与帧数/划分提示。"""
+    warnings: list[dict] = []
+
+    def add(severity: str, key: str, label: str, detail: str):
+        warnings.append({"key": key, "label": label,
+                         "severity": severity, "detail": detail})
+
+    replay = result.get("replay") or {}
+    if not replay.get("passed"):
+        detail = (replay.get("detail") or replay.get("error")
+                  or "ZVLOOK01 v2 重放校验未通过")
+        add("error", "replay", "重放校验失败", str(detail))
+
+    p = result.get("params_out") or {}
+    grid = F.unpack_grid(p["grid_1620"]) if p.get("grid_1620") else np.zeros((405, 3), int)
+    rails = int(np.count_nonzero(np.abs(grid) >= 63))
+    total = int(grid.size) if grid.size else 1
+    rail_pct = rails * 100.0 / total
+    grid_stats = p.get("grid_stats") or {}
+    if rail_pct >= 10.0:
+        add("error", "grid_rails", "405 网格大量顶轨",
+            f"{rails}/{total}（{rail_pct:.1f}%）节点顶在 ±63，高饱和/色域外可能失真")
+    elif rail_pct >= 2.0:
+        add("warn", "grid_rails", "405 网格存在顶轨",
+            f"{rails}/{total}（{rail_pct:.1f}%）节点顶在 ±63")
+
+    if params is None:
+        try:
+            params = load_training_params()
+        except Exception:
+            params = None
+    if params:
+        try:
+            lo, hi = coef_bounds(params)
+            coef = np.asarray(p.get("coef8") or [], dtype=np.int64)
+            if coef.shape == (8,):
+                hit = [i for i in range(8)
+                       if coef[i] <= int(lo[i]) or coef[i] >= int(hi[i])]
+                if hit:
+                    add("warn", "coef_bounds", "coef8 触及约束边界",
+                        "索引 " + ",".join(str(i) for i in hit)
+                        + f" 触及边界（值 {[int(coef[i]) for i in hit]}）")
+        except Exception:
+            pass
+
+    allm = ((result.get("metrics") or {}).get("all") or {}).get("post") or {}
+    mean = allm.get("de00_mean")
+    p95 = allm.get("de00_p95")
+    maxv = allm.get("de00_max")
+    if mean is not None and p95 is not None:
+        if mean > 5.0 or p95 > 12.0:
+            add("error", "metrics", "ΔE00 劣化",
+                f"all 均值 {mean:.2f} / P95 {p95:.2f}"
+                + (f" / max {maxv:.2f}" if maxv is not None else ""))
+        elif mean > 3.0 or p95 > 7.0 or (maxv is not None and maxv > 25.0):
+            add("warn", "metrics", "ΔE00 偏高",
+                f"all 均值 {mean:.2f} / P95 {p95:.2f}"
+                + (f" / max {maxv:.2f}" if maxv is not None else ""))
+
+    training = result.get("training") or {}
+    if result.get("mode") == "precise":
+        nframes = len(training.get("frames") or [])
+        if nframes < 3:
+            add("error", "frames", "训练帧数不足",
+                f"仅 {nframes} 张有效训练帧（至少需要 3 张）")
+        splits = training.get("splits") or {}
+        if splits and (int(splits.get("dev") or 0) < 1 or int(splits.get("test") or 0) < 1):
+            add("warn", "splits", "场景组划分不完整",
+                f"train/dev/test = {splits.get('train', 0)}/{splits.get('dev', 0)}/{splits.get('test', 0)}")
+
+    level = ("error" if any(w["severity"] == "error" for w in warnings)
+             else "warn" if warnings else "ok")
+    return {
+        "level": level,
+        "warnings": warnings,
+        "stats": {
+            "grid_rails": rails,
+            "grid_total": total,
+            "grid_rail_pct": round(rail_pct, 2),
+            "grid_rms": grid_stats.get("rms"),
+            "grid_nonzero": grid_stats.get("nonzero"),
+            "de00_mean": mean,
+            "de00_p95": p95,
+            "de00_max": maxv,
+        },
+    }
+
+
 # ---------------------------------------------------------------- 结果封装
 
 def _summary_from_result(result: dict) -> dict:
@@ -891,6 +1141,7 @@ def _summary_from_result(result: dict) -> dict:
         "duration_ms": result["duration_ms"],
         "metrics": metrics,
         "replay_passed": bool((result.get("replay") or {}).get("passed")),
+        "quality": result.get("quality") or {},
         "recipe_summary": {
             "matrix": p["matrix"],
             "gamma96": p["gamma96"],
@@ -949,10 +1200,13 @@ def run_training(drafts_root: Path, draft_id: str, progress) -> dict:
         params = {"raw_white": RAW_WHITE, "max_compare_frames": 5}
         result = train_quick(draft, folder, progress)
     elif mode == "precise":
-        params = load_training_params()
         if not frame_ids:
             raise TrainingError("精训至少需要选择 3 张训练帧")
-        result = train_precise(draft, folder, frame_ids, progress)
+        overrides = normalize_training_overrides(request.get("advanced"))
+        params = load_training_params(overrides)
+        result = train_precise(draft, folder, frame_ids, progress, params=params)
+        if overrides:
+            result["training"]["params_overrides"] = overrides
     else:
         raise TrainingError(f"不支持的训练模式：{mode}")
     result["trained_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -978,10 +1232,13 @@ def run_training(drafts_root: Path, draft_id: str, progress) -> dict:
     result.setdefault("recipe_summary", {})["gamma_curve"] = [
         round(float(v), 4) for v in gamma_curve]
     result["params_out"] = {**p_out, "grid_stats": _grid_stats(grid)}
+    result["quality"] = evaluate_quality(result, params if mode == "precise" else None)
     try:
         gm = ((result.get("recipe_summary") or {}).get("fit") or {}).get("grid_model") \
             or result.get("grid_model") or "nonlinear"
-        curves = compute_review_curves(draft, folder, result["params_out"], gm)
+        curves = compute_review_curves(
+            draft, folder, result["params_out"], gm,
+            dcp_target_sat=float(params.get("dcp_target_sat", DCP_TARGET_SAT)))
         result["recipe_summary"]["curve_axis"] = curves.get("curve_axis")
         result["recipe_summary"]["target_curve"] = curves["target_curve"]
         result["recipe_summary"]["model_curve"] = curves["model_curve"]

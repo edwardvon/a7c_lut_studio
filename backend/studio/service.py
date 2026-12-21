@@ -69,6 +69,21 @@ class StudioService:
         base_pack = C.base_pack_path()
         params_file = C.training_params_path()
         frames = C.list_training_frames()
+        advanced = {
+            "fit_matrix": True,
+            "fit_gamma": True,
+            "polish_rounds": 1,
+            "dcp_target_sat": 0.78,
+        }
+        grid_model = "nonlinear"
+        if params_file.is_file():
+            try:
+                from . import training as T
+                tp = T.load_training_params()
+                advanced = {k: tp[k] for k in advanced}
+                grid_model = tp.get("grid_model") or grid_model
+            except Exception:
+                pass
         return {
             "stage": "M1",
             "base_pack": {
@@ -97,6 +112,11 @@ class StudioService:
             "hsl_channels": C.HSL_CHANNELS,
             "curve_channels": C.CURVE_CHANNELS,
             "default_pre_adjust": C.DEFAULT_PRE_ADJUST,
+            "advanced_params": {
+                "ready": params_file.is_file(),
+                "defaults": advanced,
+                "grid_model": grid_model,
+            },
             "training_modes": [
                 {"key": "precise", "label": "精训",
                  "desc": "v17 流程：联合精修 matrix / gamma / coef8（ΔE00 polish），再拟合 405 网格"},
@@ -145,25 +165,48 @@ class StudioService:
             folder = self.drafts.draft_dir(draft_id)
         except DraftNotFound as exc:
             raise StudioError(404, "not_found", str(exc)) from exc
+        from . import training as T
+        need_edit = (draft.get("source") or {}).get("format") == "dcp"
         if kind == "custom":
             frame_id = str(image.get("id") or "") if isinstance(image, dict) else ""
             if not frame_id.startswith("custom:"):
                 raise StudioError(400, "bad_request", "自定义样张 ID 不合法")
-            from . import training as T
             try:
                 assets = T.ensure_frame_assets(frame_id)
+                edit_path = T.ensure_frame_edit(frame_id) if need_edit else None
             except T.TrainingError as exc:
                 raise StudioError(404, "not_found", str(exc)) from exc
             return self.preview.render(
                 draft_id, folder, draft, None, body.get("pre_adjust"),
                 frame_assets={"id": frame_id, "preview": assets["preview"],
-                              "raw_linear": assets["raw_linear"]})
+                              "raw_linear": assets["raw_linear"]},
+                edit_path=edit_path)
         builtin_id = str(image.get("id") or "iso100") if isinstance(image, dict) else "iso100"
+        edit_path = None
+        if need_edit:
+            try:
+                item = next(f for f in C.list_training_frames()
+                            if f["source"] == "builtin"
+                            and f["filename"].lower() == f"{builtin_id}.arw".lower())
+                edit_path = T.ensure_frame_edit(item["id"])
+            except StopIteration:
+                raise StudioError(404, "not_found", "内置样张不存在")
+            except T.TrainingError as exc:
+                raise StudioError(422, "edit_required", str(exc)) from exc
         return self.preview.render(draft_id, folder, draft, builtin_id,
-                                   body.get("pre_adjust"))
+                                   body.get("pre_adjust"), edit_path=edit_path)
 
     def preview_png(self, pid: str, kind: str) -> bytes:
         return self.preview.get_png(pid, kind)
+
+    def copy_draft(self, draft_id: str) -> dict:
+        try:
+            draft = self.drafts.copy(draft_id)
+        except DraftNotFound as exc:
+            raise StudioError(404, "not_found", str(exc)) from exc
+        except ValueError as exc:
+            raise StudioError(400, "bad_request", str(exc)) from exc
+        return {"draft": draft}
 
     def delete_draft(self, draft_id: str) -> bool:
         self._stop_if_running(draft_id)
@@ -314,13 +357,17 @@ class StudioService:
         return png.read_bytes()
 
     # ---------------- 训练任务 ----------------
-    def _validate_training_request(self, draft: dict, body: dict) -> tuple[str, list[str]]:
+    def _validate_training_request(self, draft: dict, body: dict) -> tuple[str, list[str], dict]:
         mode = body.get("mode") or "precise"
         if mode not in ("precise", "quick"):
             raise StudioError(400, "bad_request", "mode 只能是 precise 或 quick")
         source = draft.get("source") or {}
         fmt = source.get("format")
+        advanced_raw = body.get("advanced")
+        advanced: dict = {}
         if mode == "quick":
+            if advanced_raw not in (None, {}):
+                raise StudioError(400, "bad_request", "快速拟合不支持高级参数")
             if fmt != "cube":
                 raise StudioError(400, "bad_request", "DCP 不支持快速拟合，请使用精训")
             if (draft.get("input_domain") or "display") != "display":
@@ -346,14 +393,19 @@ class StudioService:
                 raise StudioError(400, "bad_request", "精训至少需要选择 3 张训练帧（按帧划分 train/dev/test）")
         from . import training as T
         try:
+            if advanced_raw is not None:
+                advanced = T.normalize_training_overrides(advanced_raw)
+        except T.TrainingError as exc:
+            raise StudioError(400, "bad_request", str(exc)) from exc
+        try:
             if mode == "quick":
                 T.load_base_pack()
             else:
-                T.load_training_params()
+                T.load_training_params(advanced)
                 T.load_base_pack()
         except T.TrainingConfigError as exc:
             raise StudioError(422, "training_not_ready", str(exc)) from exc
-        return mode, frames
+        return mode, frames, advanced
 
     def start_training(self, draft_id: str, body: dict) -> dict:
         draft = self.get_draft(draft_id)
@@ -365,11 +417,13 @@ class StudioService:
                 raise StudioError(409, "conflict", "该草稿已有训练任务进行中")
         if draft.get("status") == "training":
             raise StudioError(409, "conflict", "该草稿已有训练任务进行中")
-        mode, frames = self._validate_training_request(draft, body)
+        mode, frames, advanced = self._validate_training_request(draft, body)
         folder = self.drafts.draft_dir(draft_id)
         now = _now()
-        _atomic_json(folder / "train_request.json",
-                     {"mode": mode, "frames": frames, "requested_at": now})
+        req_payload = {"mode": mode, "frames": frames, "requested_at": now}
+        if advanced:
+            req_payload["advanced"] = advanced
+        _atomic_json(folder / "train_request.json", req_payload)
         job = {"status": "queued", "stage": "排队中", "progress": 0,
                "detail": "", "started_at": now, "steps": []}
         _atomic_json(folder / "job.json", job)
@@ -537,11 +591,24 @@ class StudioService:
                 gm = ((summary_recipe.get("fit") or {}).get("grid_model")
                       or (data.get("params_out") or {}).get("grid_model")
                       or "nonlinear")
+                try:
+                    tparams = T.load_training_params()
+                    sat = float(tparams.get("dcp_target_sat", T.DCP_TARGET_SAT))
+                except Exception:
+                    sat = T.DCP_TARGET_SAT
                 curves = T.compute_review_curves(
-                    draft, folder, data.get("params_out") or {}, gm)
+                    draft, folder, data.get("params_out") or {}, gm,
+                    dcp_target_sat=sat)
                 summary_recipe["curve_axis"] = curves.get("curve_axis")
                 summary_recipe["target_curve"] = curves["target_curve"]
                 summary_recipe["model_curve"] = curves["model_curve"]
+            except Exception:
+                pass
+        if not data.get("quality"):
+            try:
+                from . import training as T
+                data["quality"] = T.evaluate_quality(
+                    data, T.load_training_params() if data.get("mode") == "precise" else None)
             except Exception:
                 pass
         base = f"/api/studio/drafts/{draft_id}/result"
@@ -634,6 +701,19 @@ class StudioService:
             raise StudioError(400, "bad_meta", f"滤镜信息不合法：{exc}") from exc
         from . import training as T
         try:
+            tparams = T.load_training_params() if result.get("mode") == "precise" else None
+        except Exception:
+            tparams = None
+        quality = result.get("quality") or T.evaluate_quality(result, tparams)
+        errors = [w for w in (quality.get("warnings") or [])
+                  if w.get("severity") == "error"]
+        force = bool(body.get("force"))
+        if errors and not force:
+            detail = "；".join(f"{w.get('label')}：{w.get('detail')}" for w in errors)
+            raise StudioError(
+                409, "quality_gate",
+                f"质量门禁未通过：{detail}。如确认仍要入库，请勾选强制入库后重试")
+        try:
             _recipe, bundle = T.build_single_pack(params_out, meta, version=2)
         except ValueError as exc:
             raise StudioError(422, "bad_pack", f"生成入库包失败：{exc}") from exc
@@ -674,6 +754,9 @@ class StudioService:
             "trained_at": result.get("trained_at"),
             "duration_ms": result.get("duration_ms"),
             "replay_passed": (result.get("replay") or {}).get("passed"),
+            "quality": quality,
+            "forced_approval": bool(errors and force),
+            "forced_warnings": [w for w in errors] if (errors and force) else [],
             "metrics": metrics_summary,
             "recipe": {
                 "matrix": (result.get("params_out") or {}).get("matrix"),

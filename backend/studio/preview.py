@@ -26,6 +26,8 @@ from .pre_adjust import apply_pre_adjust
 
 _ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 RAW_WHITE = 4096.0 / 16383.0
+DCP_TARGET_SAT = 0.78
+_DISPLAY_LUMA = np.array([0.2126, 0.7152, 0.0722], dtype=np.float64)
 PROPHOTO_GAMMA = 1.8
 RESULT_CACHE_MAX = 16
 TARGET_CACHE_MAX = 6
@@ -259,25 +261,33 @@ class StudioPreviewService:
         out = apply_cube_chunked(orig.reshape(-1, 3), size, dmin, dmax, cube)
         return out.reshape(h, w, 3).astype(np.float32)
 
-    def _target_dcp(self, profile: DcpProfile, orig: np.ndarray, raw_npz: Path) -> np.ndarray:
+    def _target_dcp(self, profile: DcpProfile, orig: np.ndarray, raw_npz: Path,
+                    edit_path: Path | None = None,
+                    target_sat: float = DCP_TARGET_SAT) -> np.ndarray:
+        """DCP 目标对齐 v17 管线：Edit 渲染 → ProPhoto（color-only）→ 饱和度缩放。"""
         h, w = orig.shape[:2]
-        if not raw_npz.is_file():
-            raise StudioError(422, "raw_required", "DCP 预览需要 RAW 的线性域缓存")
+        if edit_path is None or not Path(edit_path).is_file():
+            raise StudioError(422, "edit_required", "DCP 预览需要相机 Edit 渲染缓存")
         try:
-            arr = np.asarray(np.load(str(raw_npz))["arr"], dtype=np.float64)
+            edit14 = np.asarray(np.load(str(edit_path)), dtype=np.float32)
         except Exception as exc:
-            raise StudioError(422, "raw_required", f"读取 RAW 线性域缓存失败：{exc}") from exc
-        if arr.shape[:2] != (h, w):
-            arr = _resize_rgb(arr, w, h)
-        # Sony 桥接约定：白平衡 camera-linear 除以白点锚点后直接作为线性 ProPhoto 输入
-        camera01 = np.clip(arr / RAW_WHITE, 0.0, 1.0)
-        out = profile.render_camera(camera01, use_color_matrix=False, apply_tone=True)
-        return out.reshape(h, w, 3).astype(np.float32)
+            raise StudioError(422, "edit_required", f"读取 Edit 渲染缓存失败：{exc}") from exc
+        if edit14.shape[:2] != (h, w):
+            edit14 = _resize_rgb(edit14, w, h)
+        edit01 = np.clip(edit14 / np.float32(16383.0), 0.0, 1.0)
+        pro = srgb_decode(edit01) @ SRGB_TO_PROPHOTO.T
+        out = profile.render(
+            pro, ev=-profile.baseline_exposure_offset, apply_tone=False)
+        out = np.asarray(out, dtype=np.float64).reshape(h, w, 3)
+        y = out @ _DISPLAY_LUMA
+        out = np.clip(y[..., None] + (out - y[..., None]) * float(target_sat), 0.0, 1.0)
+        return out.astype(np.float32)
 
     # ---------------- 对外接口 ----------------
     def render(self, draft_id: str, source_dir: Path, draft: dict,
                builtin_id: str | None, pre_adjust_raw: dict | None,
-               frame_assets: dict | None = None) -> dict:
+               frame_assets: dict | None = None,
+               edit_path: Path | None = None) -> dict:
         source = draft.get("source") or {}
         fmt = source.get("format")
         sha = source.get("sha256") or ""
@@ -307,7 +317,7 @@ class StudioPreviewService:
             else:
                 self._origs.move_to_end(image_key)
             orig, before_u8, before_png = cached
-            target_key = (sha, image_key, input_domain if fmt == "cube" else "dcp", fmt)
+            target_key = (sha, image_key, input_domain if fmt == "cube" else "dcp-v17", fmt)
             target = self._targets.get(target_key)
             if target is not None:
                 self._targets.move_to_end(target_key)
@@ -321,7 +331,7 @@ class StudioPreviewService:
                         target = self._target_cube(table, input_domain, orig, raw_npz)
                     elif fmt == "dcp":
                         profile = self._dcp_profile(sha, src_path.read_bytes(), filename)
-                        target = self._target_dcp(profile, orig, raw_npz)
+                        target = self._target_dcp(profile, orig, raw_npz, edit_path)
                     else:
                         raise StudioError(422, "bad_source", f"不支持的来源格式：{fmt}")
                 except StudioError:

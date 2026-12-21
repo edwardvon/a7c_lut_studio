@@ -338,8 +338,8 @@ def validate_dcp(data: bytes, filename: str) -> dict:
 
     if not report["tone_curve"]:
         _check(report["checks"], "curve_hint", "色调曲线", "warn",
-               "未包含 ProfileToneCurve 或曲线无效；完整渲染曲线将在 M2 接入后显示")
+               "未包含有效的 ProfileToneCurve；v17 目标为 color-only，色调曲线不参与渲染")
 
     _check(report["checks"], "domain_hint", "输入域", "ok",
-           "DCP 需使用相机线性域 RAW 数据；内置 RAW 可直接用于后续预览/训练")
+           "DCP 以相机 Edit 渲染为输入（v17 目标：Edit → color-only → 饱和度 0.78）；内置 RAW 可直接用于预览/训练")
     return _finalize(report)

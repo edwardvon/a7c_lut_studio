@@ -4,6 +4,7 @@ import {
   studioApproveDraft,
   studioCancelTraining,
   studioConfig,
+  studioCopyDraft,
   studioDeleteDraft,
   studioDeleteFrame,
   studioDraftJob,
@@ -36,6 +37,7 @@ import {
   IconCheck,
   IconChevronLeft,
   IconCircleCheck,
+  IconCopy,
   IconDownload,
   IconImage,
   IconInfo,
@@ -324,6 +326,7 @@ export default function StudioPage() {
 
   // 训练拟合 / 对比验收 / 入库状态
   const [trainMode, setTrainMode] = useState('precise')
+  const [advanced, setAdvanced] = useState(null)
   const [selectedFrameIds, setSelectedFrameIds] = useState(null)
   const [job, setJob] = useState(null)
   const [result, setResult] = useState(null)
@@ -716,6 +719,20 @@ export default function StudioPage() {
     }
   }
 
+  const handleCopyDraft = async (target) => {
+    if (!target) return
+    try {
+      const res = await studioCopyDraft(target.id)
+      const copy = res.draft
+      toast.success(`已复制为新草稿：${copy?.meta?.look_name || copy?.source?.filename || target.filename}`)
+      refreshDraftList()
+      return copy
+    } catch (e) {
+      toast.error(e.message || '复制草稿失败')
+      return null
+    }
+  }
+
   const handleFiles = async (files) => {
     const file = files?.[0]
     if (!file) return
@@ -917,10 +934,22 @@ export default function StudioPage() {
     setStarting(true)
     try {
       const orderedFrames = allFrameIds.filter((id) => activeFrameIds.includes(id))
-      const res = await studioStartTraining(draft.id, {
+      const adv = advanced || cfg?.advanced_params?.defaults || {
+        fit_matrix: true, fit_gamma: true, polish_rounds: 1, dcp_target_sat: 0.78,
+      }
+      const payload = {
         mode,
         frames: mode === 'precise' ? orderedFrames : [],
-      })
+      }
+      if (mode === 'precise') {
+        payload.advanced = {
+          fit_matrix: Boolean(adv.fit_matrix),
+          fit_gamma: Boolean(adv.fit_gamma),
+          polish_rounds: Math.max(0, Math.min(3, Number(adv.polish_rounds) || 0)),
+          dcp_target_sat: Math.max(0, Math.min(2, Number(adv.dcp_target_sat) || 0)),
+        }
+      }
+      const res = await studioStartTraining(draft.id, payload)
       setJob(res.job || null)
       setDraft(res.draft)
       draftRef.current = res.draft
@@ -960,27 +989,61 @@ export default function StudioPage() {
     }
   }
 
+  const approveWarnings = useMemo(() => {
+    const list = result?.quality?.warnings
+    if (Array.isArray(list) && list.length) return list
+    const fallback = []
+    if (result && !result.replay?.passed) {
+      fallback.push({ key: 'replay', label: '重放校验失败', severity: 'error', detail: '重放校验未通过' })
+    }
+    const postMean = result?.metrics?.all?.post?.de00_mean
+    const preMean = result?.metrics?.all?.pre?.de00_mean
+    if (postMean !== undefined && preMean !== undefined && postMean > preMean) {
+      fallback.push({
+        key: 'worse', label: 'ΔE00 未改善', severity: 'warn',
+        detail: `拟合后均值 ${postMean.toFixed(2)} 高于拟合前 ${preMean.toFixed(2)}`,
+      })
+    }
+    return fallback
+  }, [result])
+  const approveErrors = approveWarnings.filter((w) => w.severity === 'error')
+
   const handleApprove = async () => {
     if (!draft || !result) return
-    const warnings = []
-    if (!result.replay?.passed) warnings.push('重放校验未通过')
-    const postMean = result.metrics?.all?.post?.de00_mean
-    const preMean = result.metrics?.all?.pre?.de00_mean
-    if (postMean !== undefined && preMean !== undefined && postMean > preMean) {
-      warnings.push('拟合后 ΔE00 未优于拟合前')
-    }
-    if (warnings.length) {
+    let force = approveErrors.length > 0
+    if (approveWarnings.length) {
+      const text = approveWarnings
+        .map((w) => `${w.label}${w.detail ? `（${w.detail}）` : ''}`)
+        .join('；')
       const ok = await confirm({
-        title: '质量门禁提示',
-        message: `${warnings.join('；')}。仍要强行入库吗？记录中会保留该信息。`,
-        confirmText: '仍然入库',
-        danger: true,
+        title: force ? '质量门禁未通过' : '质量提示',
+        message: `${text}。${force ? '仍要强制入库吗？记录中会保留该信息。' : '仍要入库吗？'}`,
+        confirmText: force ? '强制入库' : '仍然入库',
+        danger: force,
       })
       if (!ok) return
     }
     setApproving(true)
     try {
-      const res = await studioApproveDraft(draft.id, { pack_name: packName.trim() })
+      const submit = (forceFlag) => studioApproveDraft(draft.id, {
+        pack_name: packName.trim(),
+        force: forceFlag,
+      })
+      let res
+      try {
+        res = await submit(force)
+      } catch (e) {
+        if (e.code !== 'quality_gate' || force) throw e
+        const ok = await confirm({
+          title: '质量门禁未通过',
+          message: `${e.message || '质量门禁未通过'}。仍要强制入库吗？记录中会保留该信息。`,
+          confirmText: '强制入库',
+          danger: true,
+        })
+        if (!ok) return
+        force = true
+        res = await submit(true)
+      }
       setDraft(res.draft)
       draftRef.current = res.draft
       syncListFromDraft(res.draft)
@@ -990,7 +1053,7 @@ export default function StudioPage() {
         pack: res.pack,
         approved_at: res.draft?.result?.approved_at || prev.approved_at,
       } : prev))
-      toast.success(res.duplicate ? '已关联素材库中的同名包' : '已入库到素材库')
+      toast.success(res.duplicate ? '已关联素材库中的同名包' : (force ? '已强制入库到素材库' : '已入库到素材库'))
       refreshDraftList()
     } catch (e) {
       toast.error(e.message || '入库失败')
@@ -1038,6 +1101,12 @@ export default function StudioPage() {
     && draft?.source?.format === 'cube'
     && (draft?.input_domain || 'display') === 'display'
   const preciseReady = readiness.base && readiness.params && frameDefs.length >= 3
+  const advDefaults = cfg?.advanced_params?.defaults || {
+    fit_matrix: true, fit_gamma: true, polish_rounds: 1, dcp_target_sat: 0.78,
+  }
+  const adv = advanced || advDefaults
+  const advOverridden = ['fit_matrix', 'fit_gamma', 'polish_rounds', 'dcp_target_sat']
+    .some((k) => adv?.[k] !== advDefaults?.[k])
   const progressPct = Math.max(0, Math.min(100, Number(job?.progress ?? draft?.training?.progress ?? 0)))
   const progressStage = job?.stage || draft?.training?.stage || '排队中'
   const progressDetail = job?.detail || ''
@@ -1138,6 +1207,7 @@ export default function StudioPage() {
             </section>
 
             {trainMode === 'precise' ? (
+              <>
               <section className="panel p-4">
                 <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
@@ -1226,6 +1296,78 @@ export default function StudioPage() {
                   默认全选本地可用帧池；可点击「导入 RAW」加入自己的 .ARW 文件（会保存到本地数据目录并生成预览缓存），自定义 RAW 训练后会优先出现在结果页对比帧中。
                 </p>
               </section>
+              <details className="panel p-4">
+                <summary className="flex cursor-pointer list-none items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[13px] font-semibold text-ink">高级参数（精训）</span>
+                    <Badge tone={advOverridden ? 'warn' : 'default'}>
+                      {advOverridden ? '已覆盖默认' : '本机默认'}
+                    </Badge>
+                  </div>
+                  <span className="text-[11px] text-faint">展开调整</span>
+                </summary>
+                <div className="mt-3 space-y-3 border-t border-line pt-3">
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <label className="flex items-center gap-2 rounded-lg border border-line bg-bg/35 px-3 py-2 text-[12px] text-ink">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(adv.fit_matrix)}
+                        onChange={(e) => setAdvanced({ ...adv, fit_matrix: e.target.checked })}
+                      />
+                      <span>matrix 联合精修</span>
+                    </label>
+                    <label className="flex items-center gap-2 rounded-lg border border-line bg-bg/35 px-3 py-2 text-[12px] text-ink">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(adv.fit_gamma)}
+                        onChange={(e) => setAdvanced({ ...adv, fit_gamma: e.target.checked })}
+                      />
+                      <span>gamma96 联合精修</span>
+                    </label>
+                    <label className="flex items-center justify-between gap-2 rounded-lg border border-line bg-bg/35 px-3 py-2 text-[12px] text-ink">
+                      <span>ΔE00 polish 轮数</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={3}
+                        step={1}
+                        className="field w-20 py-1 text-[12px]"
+                        value={adv.polish_rounds}
+                        onChange={(e) => setAdvanced({ ...adv, polish_rounds: e.target.value })}
+                      />
+                    </label>
+                    <label className={cn(
+                      'flex items-center justify-between gap-2 rounded-lg border border-line bg-bg/35 px-3 py-2 text-[12px]',
+                      draft?.source?.format === 'dcp' ? 'text-ink' : 'text-faint',
+                    )}>
+                      <span>DCP 目标饱和度{draft?.source?.format !== 'dcp' ? '（仅 DCP）' : ''}</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={2}
+                        step={0.01}
+                        disabled={draft?.source?.format !== 'dcp'}
+                        className="field w-20 py-1 text-[12px] disabled:opacity-50"
+                        value={adv.dcp_target_sat}
+                        onChange={(e) => setAdvanced({ ...adv, dcp_target_sat: e.target.value })}
+                      />
+                    </label>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] leading-relaxed text-faint">
+                    <span>
+                      网格模型 {cfg?.advanced_params?.grid_model || 'nonlinear'} · 其余关键参数读自本机 data/studio/training_params.json（不入公开仓库）
+                    </span>
+                    <button
+                      type="button"
+                      className="btn-ghost px-2 py-1 text-[11.5px]"
+                      onClick={() => setAdvanced(null)}
+                    >
+                      恢复默认
+                    </button>
+                  </div>
+                </div>
+              </details>
+              </>
             ) : (
               <section className="panel space-y-2 p-4">
                 <div className="text-[13px] font-semibold text-ink">快速拟合说明</div>
@@ -1324,7 +1466,7 @@ export default function StudioPage() {
               {FORMAT_LABELS[draft?.source?.format] || draft?.source?.format} ·{' '}
               {draft?.source?.format === 'cube'
                 ? (cfg?.input_domains?.find((d) => d.key === draft?.input_domain)?.label || '显示域 sRGB')
-                : '相机线性域（RAW）'}
+                : '相机 Edit 渲染（v17 口径）'}
             </div>
           </div>
           <div className="mt-3 flex flex-wrap gap-2">
@@ -1696,8 +1838,28 @@ export default function StudioPage() {
                   1–56 位，仅字母数字与点、下划线、连字符；入库生成单 Look ZVLOOK01 v2 包。
                 </span>
               </label>
-              {!result.replay?.passed ? (
-                <Notice tone="bad">重放校验未通过：入库前请确认配方字段或重新训练。</Notice>
+              {approveWarnings.length ? (
+                <div className="space-y-1.5">
+                  {approveWarnings.map((w) => (
+                    <Notice key={`${w.key}-${w.severity}`} tone={w.severity === 'error' ? 'bad' : 'warn'}>
+                      <span className="font-medium">{w.severity === 'error' ? '阻断' : '提示'} · {w.label}</span>
+                      {w.detail ? <span className="block text-[11px] opacity-90">{w.detail}</span> : null}
+                    </Notice>
+                  ))}
+                </div>
+              ) : (
+                <Notice tone="good">质量检查通过：重放、网格、ΔE00 均在阈值内。</Notice>
+              )}
+              {result.quality?.stats ? (
+                <div className="flex flex-wrap gap-x-3 gap-y-1 text-[10.5px] text-faint">
+                  <span>网格顶轨 {result.quality.stats.grid_rails ?? 0}/{result.quality.stats.grid_total ?? 405}（{result.quality.stats.grid_rail_pct ?? 0}%）</span>
+                  {result.quality.stats.de00_mean !== undefined && result.quality.stats.de00_mean !== null ? (
+                    <span>ΔE00 均值 {Number(result.quality.stats.de00_mean).toFixed(2)}</span>
+                  ) : null}
+                  {result.quality.stats.de00_p95 !== undefined && result.quality.stats.de00_p95 !== null ? (
+                    <span>P95 {Number(result.quality.stats.de00_p95).toFixed(2)}</span>
+                  ) : null}
+                </div>
               ) : null}
               <div className="grid gap-2">
                 <a className="btn justify-center" href={result.urls?.export_v2} download>
@@ -1791,6 +1953,21 @@ export default function StudioPage() {
               </button>
             ) : null}
             {draft ? (
+              <button
+                type="button"
+                className="btn px-2.5 py-1.5 text-[12px]"
+                title="复制源文件与预调，生成新草稿（清空训练结果）"
+                onClick={async () => {
+                  if (pendingRef.current) await flushSave()
+                  const copy = await handleCopyDraft(draft)
+                  if (copy?.id) openDraft(copy.id)
+                }}
+              >
+                <IconCopy className="h-3.5 w-3.5" />
+                复制草稿
+              </button>
+            ) : null}
+            {draft ? (
               <button type="button" className="btn-danger px-2.5 py-1.5 text-[12px]" onClick={() => askDeleteDraft(draft)}>
                 <IconTrash className="h-3.5 w-3.5" />
                 删除
@@ -1865,7 +2042,7 @@ export default function StudioPage() {
                       ],
                       [
                         '输入域',
-                        draft.source.format === 'cube' ? (domainLabel || 'display') : '相机线性域（RAW）',
+                        draft.source.format === 'cube' ? (domainLabel || 'display') : '相机 Edit 渲染（v17）',
                       ],
                     ].map(([label, value]) => (
                       <div key={label} className="rounded-lg border border-line bg-bg/45 px-3 py-2">
@@ -2006,7 +2183,7 @@ export default function StudioPage() {
                     ) : (
                       <section className="panel p-4">
                         <div className="mb-2 text-[13px] font-semibold text-ink">输入域</div>
-                        <Notice tone="info">DCP 固定走相机线性域（DNG 色彩矩阵 → ProPhoto → 便携 look），无需选择输入域。</Notice>
+                        <Notice tone="info">DCP 对齐 v17 管线：相机 Edit 渲染 → ProPhoto → color-only 便携 look → 饱和度 0.78，无需选择输入域。</Notice>
                       </section>
                     )}
                   </div>
@@ -2134,7 +2311,7 @@ export default function StudioPage() {
                         <span>
                           {draft.source.format === 'cube'
                             ? `cube 输入域：${domainLabel || draft.input_domain || 'display'}`
-                            : 'DCP：RAW 相机线性域 → 便携 look'}
+                            : 'DCP：相机 Edit 渲染 → color-only 便携 look（饱和度 0.78）'}
                         </span>
                         {currentBuiltin?.custom ? (
                           <>
@@ -2424,6 +2601,7 @@ export default function StudioPage() {
                         {item.filename}
                       </span>
                       <Badge tone="info">{FORMAT_LABELS[item.format] || item.format}</Badge>
+                      {item.copied_from ? <Badge tone="default">副本</Badge> : null}
                       {item.warning_count > 0 ? <Badge tone="warn">{item.warning_count} 警告</Badge> : null}
                     </div>
                     <div className="mt-1 truncate text-[12px] text-dim">
@@ -2442,15 +2620,26 @@ export default function StudioPage() {
                   <button type="button" className="btn-primary px-3 py-1.5 text-[12px]" onClick={() => openDraft(item.id)}>
                     打开草稿
                   </button>
-                  <button
-                    type="button"
-                    className="btn-ghost px-2 py-1.5 text-[12px] text-faint hover:text-bad"
-                    onClick={() => askDeleteDraft(item)}
-                    title="删除草稿"
-                  >
-                    <IconTrash className="h-3.5 w-3.5" />
-                    删除
-                  </button>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      className="btn-ghost px-2 py-1.5 text-[12px] text-faint hover:text-ink"
+                      onClick={() => handleCopyDraft(item)}
+                      title="复制源文件与预调，生成新草稿（清空训练结果）"
+                    >
+                      <IconCopy className="h-3.5 w-3.5" />
+                      复制
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost px-2 py-1.5 text-[12px] text-faint hover:text-bad"
+                      onClick={() => askDeleteDraft(item)}
+                      title="删除草稿"
+                    >
+                      <IconTrash className="h-3.5 w-3.5" />
+                      删除
+                    </button>
+                  </div>
                 </div>
               </div>
             )

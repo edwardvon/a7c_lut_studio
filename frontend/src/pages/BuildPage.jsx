@@ -47,6 +47,7 @@ export default function BuildPage() {
   const [packFilter, setPackFilter] = useState('')
   const [name, setName] = useState('')
   const [nameTouched, setNameTouched] = useState(false)
+  const [outputVersion, setOutputVersion] = useState(2)
   const [building, setBuilding] = useState(false)
   const [buildError, setBuildError] = useState('')
   const [result, setResult] = useState(null)
@@ -80,7 +81,7 @@ export default function BuildPage() {
     setResult(null)
     setPushing(null)
     setBuildError('')
-  }, [cart.items, name])
+  }, [cart.items, name, outputVersion])
 
   const packNames = useMemo(
     () => Array.from(new Set(looks.map((l) => l.pack_name).filter(Boolean))),
@@ -129,14 +130,15 @@ export default function BuildPage() {
       const d = await apiFetch('/api/library/build', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: trimmedName, look_ids: ids }),
+        body: JSON.stringify({ name: trimmedName, look_ids: ids, version: outputVersion }),
       })
+      const ver = Number(d.bundle?.version ?? outputVersion)
       setResult({ ...d, builtIds: ids, builtName: trimmedName })
       setPushing(null)
       toast.success(
         d.duplicate
-          ? `内容相同的 v2 包已存在：${d.pack.name}`
-          : `已生成 ${d.pack.name}.bin（${d.bundle.count} 个 Look）`,
+          ? `内容相同的 v${ver} 包已存在：${d.pack.name}`
+          : `已生成 ${d.pack.name}.bin（v${ver}，${d.bundle.count} 个 Look）`,
       )
     } catch (e) {
       const msg = e.message || '生成失败'
@@ -155,6 +157,15 @@ export default function BuildPage() {
       return
     }
     const packName = result.pack.name
+    if (Number(result.bundle?.version ?? 2) === 1) {
+      const ok = await confirm({
+        title: '确认推送 v1 兼容包到相机？',
+        message: '当前相机生态使用 ZVLOOK01 v2；v1 包仅用于社区旧插件与兼容工具，推送后相机可能无法识别。仍要继续吗？',
+        confirmText: '仍然推送 v1',
+        danger: true,
+      })
+      if (!ok) return
+    }
     setPushing({ progress: 0, message: '正在读取生成包…', tone: 'info' })
     try {
       const resp = await fetch(result.download_url)
@@ -210,7 +221,7 @@ export default function BuildPage() {
     <div className="mx-auto max-w-[1600px] p-3 sm:p-6">
       <PageHeader
         title="组包"
-        desc="从素材库挑选 1–18 个 Look，按顺序生成相机可直接加载的 ZVLOOK01 v2 包。"
+        desc="从素材库挑选 1–18 个 Look，按顺序生成相机可直接加载的 ZVLOOK01 包（默认 v2，可选 v1 兼容输出）。"
       />
 
       {looksError ? <Notice tone="bad" className="mb-4">加载素材库失败：{looksError}</Notice> : null}
@@ -554,9 +565,41 @@ export default function BuildPage() {
               </p>
             ) : (
               <p className="mt-1.5 text-[11px] leading-relaxed text-faint">
-                1–56 位，仅字母、数字、点、下划线、连字符；会统一输出为 v2 格式。
+                1–56 位，仅字母、数字、点、下划线、连字符。
               </p>
             )}
+
+            <div className="mt-3">
+              <span className="mb-1.5 block text-[12.5px] font-medium text-dim">输出格式</span>
+              <div className="grid grid-cols-2 gap-2">
+                {[
+                  { v: 2, label: 'v2（默认）', desc: '含 coef24 动态色度，当前相机生态' },
+                  { v: 1, label: 'v1 兼容', desc: '2156 B/条，社区旧版壳与工具' },
+                ].map((opt) => (
+                  <button
+                    key={opt.v}
+                    type="button"
+                    className={cn(
+                      'rounded-lg border px-2.5 py-2 text-left transition-colors',
+                      outputVersion === opt.v
+                        ? 'border-accent/60 bg-accent/10'
+                        : 'border-line bg-bg/40 hover:border-line2',
+                    )}
+                    onClick={() => setOutputVersion(opt.v)}
+                  >
+                    <span className={cn('block text-[12px] font-medium', outputVersion === opt.v ? 'text-accent' : 'text-ink')}>
+                      {opt.label}
+                    </span>
+                    <span className="mt-0.5 block text-[10.5px] leading-snug text-faint">{opt.desc}</span>
+                  </button>
+                ))}
+              </div>
+              {outputVersion === 1 ? (
+                <p className="mt-1.5 text-[10.5px] leading-relaxed text-warn">
+                  v1 兼容包会丢弃 coef24 动态色度，仅建议用于旧插件或社区工具。
+                </p>
+              ) : null}
+            </div>
 
             {buildError ? (
               <Notice tone="bad" className="mt-3">
@@ -571,7 +614,7 @@ export default function BuildPage() {
               disabled={!canBuild}
             >
               {building ? <Spinner className="h-4 w-4" /> : <IconLayers className="h-4 w-4" />}
-              {building ? '正在生成…' : `生成 v2 包${count ? `（${count} 个 Look）` : ''}`}
+              {building ? '正在生成…' : `生成 v${outputVersion} 包${count ? `（${count} 个 Look）` : ''}`}
             </button>
             {!count ? (
               <p className="mt-2 text-center text-[11px] text-faint">至少添加 1 个 Look 后可生成</p>
@@ -590,7 +633,7 @@ export default function BuildPage() {
               </div>
               <div className="min-w-0">
                 <div className="truncate text-[13.5px] font-semibold text-ink">
-                  已生成 {result.pack.name}.bin
+                  已生成 {result.pack.name}.bin（v{result.bundle.version}）
                   {result.duplicate ? (
                     <span className="ml-2 font-normal text-warn">内容与已有包相同，已复用现有条目</span>
                   ) : null}

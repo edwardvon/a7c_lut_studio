@@ -381,8 +381,12 @@ def _resize_linear(base: np.ndarray, max_side: int) -> np.ndarray:
 
 
 def decode_arw_base_linear(image_bytes: bytes, max_side: int = 1100,
-                           scale: int = 4):
-    """用带 rawpy + bridge 的解释器解码 ARW，返回 camera-linear 输入域数组。"""
+                           scale: int = 4, edit_cache: Path | None = None):
+    """用带 rawpy + bridge 的解释器解码 ARW，返回 camera-linear 输入域数组。
+
+    指定 edit_cache 时同时生成相机 Edit 渲染（legacy 链）的显示域 14-bit 缓存，
+    供 v17 DCP 精训/预览目标口径使用。
+    """
     worker = Path(__file__).with_name("arw_worker.py")
     tmp_root = REPO_ROOT / "tmp"
     try:
@@ -392,14 +396,16 @@ def decode_arw_base_linear(image_bytes: bytes, max_side: int = 1100,
     workdir = Path(tempfile.mkdtemp(prefix="lut_arw_", dir=str(tmp_root)))
     arw_path = workdir / "input.ARW"
     out_path = workdir / "raw.npy"
+    edit_out_path = workdir / "edit14.npy" if edit_cache is not None else None
     last_err = ""
     try:
         arw_path.write_bytes(image_bytes)
         for py in _arw_python_candidates():
             try:
-                proc = subprocess.run(
-                    [str(py), str(worker), str(arw_path), str(out_path), str(scale)],
-                    capture_output=True, text=True, timeout=180)
+                cmd = [str(py), str(worker), str(arw_path), str(out_path), str(scale)]
+                if edit_out_path is not None:
+                    cmd.append(str(edit_out_path))
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
             except subprocess.TimeoutExpired:
                 last_err = f"{py}: 解码超时"
                 continue
@@ -413,6 +419,25 @@ def decode_arw_base_linear(image_bytes: bytes, max_side: int = 1100,
                     continue
                 orig_h, orig_w = arr.shape[:2]
                 arr = _resize_linear(arr, max_side)
+                if edit_out_path is not None:
+                    if not edit_out_path.exists():
+                        last_err = f"{py}: worker 未输出 Edit 渲染缓存"
+                        continue
+                    try:
+                        edit14 = np.asarray(np.load(str(edit_out_path)), dtype=np.float32)
+                        h, w = arr.shape[:2]
+                        if edit14.shape[:2] != (h, w):
+                            edit14 = _resize_linear(edit14, max_side)
+                        if edit14.shape[:2] != (h, w):
+                            last_err = f"{py}: Edit 渲染形状不匹配 {edit14.shape} vs {arr.shape}"
+                            continue
+                        edit_cache.parent.mkdir(parents=True, exist_ok=True)
+                        tmp_edit = edit_cache.with_name(edit_cache.name + ".tmp.npy")
+                        np.save(str(tmp_edit), np.clip(edit14, 0, 16383).astype(np.uint16))
+                        os.replace(tmp_edit, edit_cache)
+                    except Exception as exc:
+                        last_err = f"{py}: 写入 Edit 渲染缓存失败 {exc}"
+                        continue
                 return arr, orig_w, orig_h
             detail = (proc.stderr or proc.stdout or "").strip().splitlines()
             last_err = (detail[-1] if detail else f"{py}: worker 退出码 {proc.returncode}")

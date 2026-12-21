@@ -112,7 +112,10 @@ class DraftStore:
                 "trained_at": result.get("trained_at"),
                 "pack_id": pack.get("id"),
                 "pack_name": result.get("pack_name") or pack.get("name"),
+                "quality_level": (result.get("quality") or {}).get("level"),
             }
+        if draft.get("copied_from"):
+            out["copied_from"] = draft.get("copied_from")
         if train:
             out["training"] = {
                 "mode": train.get("mode"),
@@ -208,6 +211,76 @@ class DraftStore:
             self._write_json(folder / "draft.json", draft)
             return draft
 
+    # ---------------- 复制 ----------------
+    def _unique_look_id(self, base: str, exclude_id: str) -> str:
+        used = set()
+        for item in self.list_summaries():
+            if item.get("id") == exclude_id:
+                continue
+            lid = (item.get("meta") or {}).get("look_id")
+            if lid:
+                used.add(lid)
+        base = (base or "look").strip() or "look"
+        max_bytes = 31
+
+        def fit(name: str, suffix: str) -> str:
+            head = name
+            while head and len((head + suffix).encode("utf-8")) > max_bytes:
+                head = head[:-1]
+            return (head or "look") + suffix
+
+        cand = fit(base, "-copy")
+        if cand not in used:
+            return cand
+        n = 2
+        while True:
+            cand = fit(base, f"-copy{n}")
+            if cand not in used:
+                return cand
+            n += 1
+
+    def copy(self, draft_id: str) -> dict:
+        """复制草稿：保留源文件/校验报告/meta/pre_adjust/输入域，清空训练与结果。"""
+        with self._lock:
+            src = self.get(draft_id)
+            src_dir = self.draft_dir(draft_id)
+            source = dict(src.get("source") or {})
+            stored_name = source.get("stored_name") or f"source.{source.get('format')}"
+            src_path = self.source_path(draft_id, stored_name)
+            data = src_path.read_bytes()
+            meta = dict(src.get("meta") or {})
+            meta["look_id"] = self._unique_look_id(meta.get("look_id") or "", draft_id)
+            name = str(meta.get("look_name") or "").strip()
+            suffix = " 副本"
+            if name and len((name + suffix).encode("utf-8")) <= 63:
+                meta["look_name"] = name + suffix
+            try:
+                meta = validate_meta(meta, fallback_stem=Path(source.get("filename") or "look").stem)
+            except ValueError:
+                meta = dict(src.get("meta") or {})
+            new_id = uuid.uuid4().hex
+            with self._lock:
+                dst_dir = self._dir(new_id)
+                dst_dir.mkdir(parents=True, exist_ok=False)
+                (dst_dir / stored_name).write_bytes(data)
+                now = _now()
+                draft = {
+                    "id": new_id,
+                    "status": "preview",
+                    "created_at": now,
+                    "updated_at": now,
+                    "copied_from": draft_id,
+                    "source": source,
+                    "report": src.get("report") or {},
+                    "meta": meta,
+                    "input_domain": src.get("input_domain"),
+                    "pre_adjust": dict(src.get("pre_adjust") or DEFAULT_PRE_ADJUST),
+                    "training": None,
+                    "result": None,
+                }
+                self._write_json(dst_dir / "draft.json", draft)
+                return draft
+
     # ---------------- 更新 ----------------
     def update(self, draft_id: str, patch: dict) -> dict:
         if not isinstance(patch, dict):
@@ -245,7 +318,7 @@ class DraftStore:
                     draft["input_domain"] = value
                 elif fmt == "dcp":
                     if value not in (None, ""):
-                        raise ValueError("DCP 固定使用相机线性域，无需指定输入域")
+                        raise ValueError("DCP 固定使用相机 Edit 渲染口径，无需指定输入域")
                     draft["input_domain"] = None
                 else:
                     draft["input_domain"] = None

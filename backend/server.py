@@ -429,6 +429,12 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     result = self._studio_call(lambda: service.approve_draft(segs[0], req))
                 return self._json(200, {"ok": True, **result})
+            if len(segs) == 2 and segs[1] == "copy":
+                if self.headers.get("Content-Length"):
+                    self._read_body(MAX_JSON_BYTES)
+                service = self._studio()
+                result = self._studio_call(lambda: service.copy_draft(segs[0]))
+                return self._json(200, {"ok": True, **result})
             if len(segs) == 2 and segs[1] == "cancel":
                 if self.headers.get("Content-Length"):
                     self._read_body(MAX_JSON_BYTES)

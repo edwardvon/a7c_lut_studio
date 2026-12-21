@@ -39,12 +39,20 @@ def main() -> int:
     sys.path.insert(0, str(_custom_lut_root() / "new_training_v11"))
     import edit_truth as ET
 
-    lin, _look, _looks = ET.load(str(arw_path), style="Standard", scale=scale)
+    lin, look, _looks = ET.load(str(arw_path), style="Standard", scale=scale)
     arr = np.asarray(lin, dtype=np.float32) / np.float32(ET.FULL14)
     k = FLIP_ROT90.get(_orientation(arw_path), 0)
     if k:
         arr = np.ascontiguousarray(np.rot90(arr, k))
     np.save(str(out_path), arr)
+    edit_out = sys.argv[4] if len(sys.argv) > 4 else ""
+    if edit_out:
+        # 相机 Edit 渲染（legacy 链）显示域 14-bit，用于 v17 DCP 精训目标口径
+        edit = np.clip(np.asarray(look.render(lin), dtype=np.float64) / float(ET.FULL14), 0.0, 1.0)
+        if k:
+            edit = np.ascontiguousarray(np.rot90(edit, k))
+        edit14 = np.clip(edit * float(ET.FULL14) + 0.5, 0, 16383).astype(np.uint16)
+        np.save(edit_out, edit14)
     return 0
 
 

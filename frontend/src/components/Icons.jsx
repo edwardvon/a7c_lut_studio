@@ -116,6 +116,13 @@ export const IconDownload = (p) => (
   </Svg>
 )
 
+export const IconCopy = (p) => (
+  <Svg {...p}>
+    <rect x="9" y="9" width="11" height="11" rx="2" />
+    <path d="M5 15V6a2 2 0 0 1 2-2h9" />
+  </Svg>
+)
+
 export const IconTrash = (p) => (
   <Svg {...p}>
     <path d="M4 7h16M9 7V4.5h6V7M6.5 7l.8 12a1.5 1.5 0 0 0 1.5 1.4h6.4a1.5 1.5 0 0 0 1.5-1.4l.8-12" />

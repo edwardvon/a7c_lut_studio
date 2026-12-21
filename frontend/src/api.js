@@ -187,6 +187,14 @@ export function studioPatchDraft(id, patch) {
   })
 }
 
+export function studioCopyDraft(id) {
+  return apiFetch(`/api/studio/drafts/${encodeURIComponent(id)}/copy`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  })
+}
+
 export function studioDeleteDraft(id) {
   return apiFetch(`/api/studio/drafts/${encodeURIComponent(id)}`, { method: 'DELETE' })
 }

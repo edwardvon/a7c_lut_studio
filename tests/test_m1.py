@@ -332,6 +332,214 @@ class TrainingEngineTests(unittest.TestCase):
             tmp.cleanup()
 
 
+class TrainingAdvancedTests(unittest.TestCase):
+    def test_precise_advanced_override_plumbing(self):
+        if not training_ready():
+            self.skipTest("缺少本地训练参数/基础风格包/内置预览缓存")
+        tmp = make_tmp_dir()
+        try:
+            root = Path(tmp.name) / "drafts"
+            svc = StudioService(root)
+            draft = svc.import_file("warm.cube", warm_cube(4))["draft"]
+            did = draft["id"]
+            folder = root / did
+            frames = [f["id"] for f in C.list_training_frames()
+                      if f["source"] == "builtin"][:3]
+            req = {"mode": "precise", "frames": frames,
+                   "advanced": {"polish_rounds": 0, "fit_gamma": False, "fit_matrix": True}}
+            (folder / "train_request.json").write_text(json.dumps(req), encoding="utf-8")
+            out = T.run_training(root, did, lambda *a, **k: None)
+            fit = out["recipe_summary"]["fit"]
+            self.assertEqual(fit.get("profile"), "v17")
+            self.assertEqual(fit["v17"]["polish"], [])
+            self.assertFalse(fit["v17"].get("fit_gamma", True))
+            self.assertTrue(fit["v17"].get("fit_matrix", True))
+            self.assertEqual(out["training"]["params_overrides"],
+                             {"polish_rounds": 0, "fit_gamma": False, "fit_matrix": True})
+            self.assertTrue(out["replay"]["passed"])
+            self.assertIn("quality", out)
+        finally:
+            tmp.cleanup()
+
+
+class DcpV17TargetTests(unittest.TestCase):
+    def test_target_pipeline_and_preview_use_v17_edit_target(self):
+        import numpy as np
+        from studio.dcp_render import DcpProfile, PROPHOTO_TO_SRGB
+        tmp = make_tmp_dir()
+        try:
+            raw_dcp = _minimal_dcp()
+            folder = Path(tmp.name) / "draft"
+            folder.mkdir()
+            (folder / "source.dcp").write_bytes(raw_dcp)
+            draft = {
+                "source": {"format": "dcp", "filename": "x.dcp", "stored_name": "source.dcp"},
+                "input_domain": "display",
+                "pre_adjust": {},
+            }
+            pipeline = T.TargetPipeline(draft, folder)
+            rng = np.random.default_rng(7)
+            edit01 = rng.uniform(0.05, 0.95, size=(4, 5, 3))
+            lin = np.zeros((20, 3))
+            out = pipeline.target(lin, lin, edit01.reshape(-1, 3)).reshape(4, 5, 3)
+            # 恒等 DCP（仅单位色调曲线，color-only 跳过）：目标是 Edit 渲染后再按 0.78 缩放饱和度
+            y = edit01 @ T.DISPLAY_LUMA
+            expect = np.clip(y[..., None] + (edit01 - y[..., None]) * 0.78, 0.0, 1.0)
+            self.assertLess(float(np.abs(out - expect).max()), 1e-6)
+            # 未提供 Edit 时退回 Standard 基座近似（用于曲线场景）
+            proxy_out = pipeline.render(lin, lin)
+            self.assertEqual(proxy_out.shape, (20, 3))
+            self.assertTrue(np.isfinite(proxy_out).all())
+            # preview._target_dcp 与训练目标管线逐像素一致
+            edit14 = np.clip(edit01 * 16383.0 + 0.5, 0, 16383).astype(np.uint16)
+            edit_path = Path(tmp.name) / "edit14.npy"
+            np.save(str(edit_path), edit14)
+            pvs = PV.StudioPreviewService()
+            profile = DcpProfile.from_bytes(raw_dcp, "x.dcp")
+            pv_out = pvs._target_dcp(
+                profile, np.zeros((4, 5, 3)), Path(tmp.name) / "unused.npz",
+                edit_path=edit_path)
+            pv_target = np.clip(edit14.astype(np.float64) / 16383.0, 0.0, 1.0)
+            # 线路近似：uint16 量化后经 sRGB→ProPhoto→sRGB 往返 + 饱和度 0.78 应接近解析值
+            pv_y = pv_target @ T.DISPLAY_LUMA
+            pv_expect = np.clip(
+                pv_y[..., None] + (pv_target - pv_y[..., None]) * 0.78, 0.0, 1.0)
+            self.assertLess(float(np.abs(pv_out - pv_expect).max()), 0.02)
+            pv_pipe = pipeline.target(lin, lin, pv_target.reshape(-1, 3)).reshape(4, 5, 3)
+            self.assertLess(float(np.abs(pv_out - pv_pipe).max()), 1e-4)
+            # 缺少 Edit 缓存时预览明确报错
+            with self.assertRaises(StudioError) as ctx:
+                pvs._target_dcp(profile, np.zeros((4, 5, 3)), Path(tmp.name) / "unused.npz")
+            self.assertEqual(ctx.exception.code, "edit_required")
+        finally:
+            tmp.cleanup()
+
+
+class QualityGateTests(unittest.TestCase):
+    def _good_result(self, **overrides):
+        import numpy as np
+        base = {
+            "mode": "quick",
+            "params_out": neutral_params(grid_1620=F.pack_grid(np.zeros((405, 3), dtype=int))),
+            "replay": {"passed": True},
+            "metrics": {"all": {"pre": {"de00_mean": 4.0},
+                                "post": {"de00_mean": 1.2, "de00_p95": 3.5, "de00_max": 9.0}}},
+        }
+        base.update(overrides)
+        return base
+
+    def test_evaluate_quality_levels(self):
+        import numpy as np
+        good = T.evaluate_quality(self._good_result())
+        self.assertEqual(good["level"], "ok", good)
+        self.assertEqual(good["stats"]["grid_rails"], 0)
+        # 网格大量顶轨 → 阻断
+        rails = F.pack_grid(np.full((405, 3), 63, dtype=int))
+        bad = T.evaluate_quality(self._good_result(
+            params_out=neutral_params(grid_1620=rails)))
+        self.assertEqual(bad["level"], "error")
+        self.assertIn("grid_rails", [w["key"] for w in bad["warnings"]])
+        self.assertEqual(bad["warnings"][0]["severity"], "error")
+        # 少量顶轨 + ΔE00 偏高 → 仅警告
+        few = np.zeros((405, 3), dtype=int)
+        few[:12] = 63  # 12/1215 ≈ 0.99%
+        warn = T.evaluate_quality(self._good_result(
+            params_out=neutral_params(grid_1620=F.pack_grid(few)),
+            metrics={"all": {"pre": {"de00_mean": 4.0},
+                             "post": {"de00_mean": 3.4, "de00_p95": 8.0, "de00_max": 12.0}}}))
+        self.assertEqual(warn["level"], "warn")
+        keys = [w["key"] for w in warn["warnings"]]
+        self.assertIn("grid_rails", keys)
+        self.assertIn("metrics", keys)
+        # 重放失败 → error
+        replay = T.evaluate_quality(self._good_result(replay={"passed": False}))
+        self.assertEqual(replay["level"], "error")
+        self.assertIn("replay", [w["key"] for w in replay["warnings"]])
+
+    def test_approve_blocks_quality_error_and_allows_force(self):
+        tmp = make_tmp_dir()
+        try:
+            store = S.Store(Path(tmp.name) / "store.db")
+            svc = StudioService(Path(tmp.name) / "drafts", store=store)
+            draft = svc.import_file("warm.cube", warm_cube(4))["draft"]
+            did = draft["id"]
+            svc.update_draft(did, {"meta": {"look_name": "门禁测试", "look_id": "gate-test"}})
+            folder = Path(tmp.name) / "drafts" / did
+            result = self._good_result(
+                params_out=neutral_params(),
+                replay={"passed": False},
+                metrics={"all": {"pre": {"de00_mean": 4.0},
+                                 "post": {"de00_mean": 5.5, "de00_p95": 13.0, "de00_max": 30.0}}})
+            (folder / "result").mkdir(parents=True, exist_ok=True)
+            (folder / "result" / "result.json").write_text(
+                json.dumps(result, ensure_ascii=False), encoding="utf-8")
+            with self.assertRaises(StudioError) as ctx:
+                svc.approve_draft(did, {"pack_name": "gate_pack"})
+            self.assertEqual(ctx.exception.status, 409)
+            self.assertEqual(ctx.exception.code, "quality_gate")
+            res = svc.approve_draft(did, {"pack_name": "gate_pack", "force": True})
+            pack = res["pack"]
+            self.assertEqual(pack["name"], "gate_pack")
+            self.assertTrue(pack["meta"]["forced_approval"])
+            forced_keys = [w["key"] for w in pack["meta"]["forced_warnings"]]
+            self.assertIn("replay", forced_keys)
+            self.assertIn("metrics", forced_keys)
+            self.assertEqual(pack["meta"]["quality"]["level"], "error")
+        finally:
+            tmp.cleanup()
+
+
+class AdvancedParamTests(unittest.TestCase):
+    def test_normalize_overrides_and_local_merge(self):
+        self.assertEqual(
+            T.normalize_training_overrides(
+                {"fit_matrix": False, "fit_gamma": True, "polish_rounds": 2, "dcp_target_sat": 0.9}),
+            {"fit_matrix": False, "fit_gamma": True, "polish_rounds": 2, "dcp_target_sat": 0.9})
+        for bad in ("x", {"unknown": 1}, {"fit_matrix": "yes"}, {"polish_rounds": 4},
+                    {"polish_rounds": True}, {"dcp_target_sat": 2.5}, {"dcp_target_sat": "a"}):
+            with self.assertRaises(T.TrainingError):
+                T.normalize_training_overrides(bad)
+        if not C.training_params_path().is_file():
+            self.skipTest("缺少本地训练参数")
+        base = T.load_training_params()
+        merged = T.load_training_params({"polish_rounds": 0, "dcp_target_sat": 0.85})
+        self.assertEqual(base["polish_rounds"], 1)
+        self.assertEqual(merged["polish_rounds"], 0)
+        self.assertAlmostEqual(merged["dcp_target_sat"], 0.85)
+        # 不覆盖其他本机参数
+        self.assertEqual(merged["raw_white"], base["raw_white"])
+
+    def test_service_validates_advanced_request_and_config(self):
+        if not training_ready():
+            self.skipTest("缺少本地训练参数/基础风格包/内置预览缓存")
+        tmp = make_tmp_dir()
+        try:
+            svc = StudioService(Path(tmp.name) / "drafts")
+            pack = svc.config_payload()
+            self.assertIn("advanced_params", pack)
+            defaults = pack["advanced_params"]["defaults"]
+            for key in ("fit_matrix", "fit_gamma", "polish_rounds", "dcp_target_sat"):
+                self.assertIn(key, defaults)
+            draft = svc.import_file("warm.cube", warm_cube(4))["draft"]
+            frames = [f["id"] for f in C.list_training_frames() if f["source"] == "builtin"][:3]
+            mode, picked, adv = svc._validate_training_request(
+                draft, {"mode": "precise", "frames": frames,
+                        "advanced": {"fit_matrix": False, "polish_rounds": 0, "dcp_target_sat": 0.9}})
+            self.assertEqual(mode, "precise")
+            self.assertEqual(picked, frames)
+            self.assertEqual(adv, {"fit_matrix": False, "polish_rounds": 0, "dcp_target_sat": 0.9})
+            with self.assertRaises(StudioError) as ctx:
+                svc._validate_training_request(
+                    draft, {"mode": "precise", "frames": frames, "advanced": {"polish_rounds": 9}})
+            self.assertEqual(ctx.exception.status, 400)
+            with self.assertRaises(StudioError) as ctx2:
+                svc._validate_training_request(
+                    draft, {"mode": "quick", "advanced": {"polish_rounds": 0}})
+            self.assertEqual(ctx2.exception.status, 400)
+        finally:
+            tmp.cleanup()
+
+
 class CustomFrameTests(unittest.TestCase):
     def test_custom_raw_import_priority_and_delete(self):
         tmp = make_tmp_dir()
@@ -522,6 +730,77 @@ class StudioHttpM1Tests(unittest.TestCase):
             {"Content-Type": "application/json"})
         self.assertEqual(status, 200, again)
         self.assertEqual(again["pack"]["id"], pack["id"])
+
+    def test_draft_copy_and_build_v1_http(self):
+        status, res = self._req(
+            "POST", "/api/studio/import?filename=warm.cube", warm_cube(4),
+            {"Content-Type": "application/octet-stream"})
+        self.assertEqual(status, 200)
+        did = res["draft"]["id"]
+        status, patched = self._req(
+            "PATCH", f"/api/studio/drafts/{did}",
+            json.dumps({"meta": {"look_name": "复制测试", "look_id": "copy-src"},
+                        "pre_adjust": {"vibrance": 25},
+                        "input_domain": "linear"}).encode(),
+            {"Content-Type": "application/json"})
+        self.assertEqual(status, 200, patched)
+        status, copied = self._req(
+            "POST", f"/api/studio/drafts/{did}/copy", b"{}",
+            {"Content-Type": "application/json"})
+        self.assertEqual(status, 200, copied)
+        cd = copied["draft"]
+        self.assertNotEqual(cd["id"], did)
+        self.assertEqual(cd["status"], "preview")
+        self.assertIsNone(cd["result"])
+        self.assertIsNone(cd["training"])
+        self.assertEqual(cd["copied_from"], did)
+        self.assertEqual(cd["meta"]["look_name"], "复制测试 副本")
+        self.assertNotEqual(cd["meta"]["look_id"], "copy-src")
+        self.assertTrue(cd["meta"]["look_id"].startswith("copy-src"))
+        self.assertEqual(cd["input_domain"], "linear")
+        self.assertEqual(cd["pre_adjust"], patched["draft"]["pre_adjust"])
+        copy_file = Path(self.tmp.name) / "drafts" / cd["id"] / "source.cube"
+        self.assertEqual(copy_file.read_bytes(), warm_cube(4))
+        # 再次复制：look_id 继续唯一化，且不影响原草稿
+        status, copied2 = self._req(
+            "POST", f"/api/studio/drafts/{did}/copy", b"{}",
+            {"Content-Type": "application/json"})
+        self.assertEqual(status, 200, copied2)
+        self.assertNotEqual(copied2["draft"]["meta"]["look_id"], cd["meta"]["look_id"])
+        status, got = self._req("GET", f"/api/studio/drafts/{did}")
+        self.assertEqual(status, 200)
+        self.assertEqual(got["draft"]["meta"]["look_id"], "copy-src")
+        self.assertEqual(got["draft"]["status"], "preview")
+        status, _err = self._req(
+            "POST", f"/api/studio/drafts/{'0' * 32}/copy", b"{}",
+            {"Content-Type": "application/json"})
+        self.assertEqual(status, 404)
+
+        # 组包：默认 v2，显式 version=1 输出 v1 兼容包并可下载
+        _r, v2 = T.build_single_pack(
+            neutral_params(), {"look_id": "v1look", "look_name": "v1测试", "revision": 1}, 2)
+        self.store.import_pack(v2, "v2look.bin", source="studio")
+        look_id = self.store.list_looks()[0]["id"]
+        status, built1 = self._req(
+            "POST", "/api/library/build",
+            json.dumps({"name": "combo_v1", "look_ids": [look_id], "version": 1}).encode(),
+            {"Content-Type": "application/json"})
+        self.assertEqual(status, 200, built1)
+        self.assertEqual(built1["bundle"]["version"], 1)
+        st, raw, _h = self._req("GET", built1["download_url"], raw=True)
+        self.assertEqual(st, 200)
+        self.assertEqual(B.parse_bundle(raw)["version"], 1)
+        status, built2 = self._req(
+            "POST", "/api/library/build",
+            json.dumps({"name": "combo_v2", "look_ids": [look_id]}).encode(),
+            {"Content-Type": "application/json"})
+        self.assertEqual(status, 200, built2)
+        self.assertEqual(built2["bundle"]["version"], 2)
+        status, bad = self._req(
+            "POST", "/api/library/build",
+            json.dumps({"name": "combo_v3", "look_ids": [look_id], "version": 3}).encode(),
+            {"Content-Type": "application/json"})
+        self.assertEqual(status, 400)
 
 
 if __name__ == "__main__":
