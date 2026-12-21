@@ -425,6 +425,15 @@ class Handler(BaseHTTPRequestHandler):
             result = self._studio_call(
                 lambda: service.import_look_from_library(req.get("look_id")))
             return self._json(200, {"ok": True, **result})
+        if path == "/api/studio/style/simulate":
+            qs = parse_qs(parts.query)
+            draft_id = qs.get("draft_id", [""])[0]
+            filename = qs.get("filename", [""])[0]
+            data = self._read_body(MAX_STUDIO_IMPORT_BYTES)
+            service = self._studio()
+            result = self._studio_call(
+                lambda: service.simulate_style_from_reference(draft_id, filename, data))
+            return self._json(200, {"ok": True, **result})
         if path in ("/api/studio/looks/inspect", "/api/studio/looks/import"):
             qs = parse_qs(parts.query)
             filename = qs.get("filename", [""])[0]

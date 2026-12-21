@@ -334,6 +334,27 @@ class LookTuneTests(unittest.TestCase):
             st, png, _h = req("GET", pv["urls"]["after"], raw=True)
             self.assertEqual(st, 200)
             self.assertTrue(png.startswith(b"\x89PNG"))
+            # 参考图风格模拟：上传暖色参考图，返回可用的 pre_adjust 初调参数
+            import io
+            import numpy as np
+            from PIL import Image
+            xx = np.linspace(0.0, 1.0, 64, dtype=np.float32)[None, :]
+            yy = np.linspace(0.0, 1.0, 48, dtype=np.float32)[:, None]
+            ref_arr = np.zeros((48, 64, 3), dtype=np.uint8)
+            ref_arr[..., 0] = np.clip(150 + 85 * xx, 0, 255).astype(np.uint8)
+            ref_arr[..., 1] = np.clip(120 + 70 * yy, 0, 255).astype(np.uint8)
+            ref_arr[..., 2] = np.clip(70 + 45 * xx, 0, 255).astype(np.uint8)
+            buf = io.BytesIO()
+            Image.fromarray(ref_arr, mode="RGB").save(buf, format="PNG")
+            st, sim = req(
+                "POST",
+                f"/api/studio/style/simulate?draft_id={did}&filename=warm.png",
+                buf.getvalue(), {"Content-Type": "application/octet-stream"})
+            self.assertEqual(st, 200, sim)
+            self.assertIn("adj", sim)
+            self.assertIsInstance(sim.get("match_error"), (int, float))
+            norm_sim = LE.normalize_controls({"adj": sim["adj"]}, recipe)
+            self.assertEqual(norm_sim["adj"]["strength"], 100.0)
             st, patched = req("PATCH", f"/api/studio/drafts/{did}",
                               json.dumps({"look_controls": {"adj": moderate_adj()}}).encode(),
                               {"Content-Type": "application/json"})

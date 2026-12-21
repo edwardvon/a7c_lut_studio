@@ -13,6 +13,7 @@ import {
   studioLookFromLibrary,
   studioLookPreview,
   studioPatchDraft,
+  studioStyleSimulate,
 } from '../api.js'
 import { useConfirm } from '../context/ConfirmContext.jsx'
 import { useToast } from '../context/ToastContext.jsx'
@@ -304,6 +305,11 @@ function LookTuneHome() {
     () => Array.from(new Set(looks.map((l) => l.pack_name).filter(Boolean))),
     [looks],
   )
+  const adobeBase = useMemo(
+    () => looks.find((l) => /adobe\s*standard/i.test(l.name || ''))
+      || looks.find((l) => /adobe[-_ ]?standard/i.test(l.look_id || '')),
+    [looks],
+  )
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
     return looks.filter((l) => {
@@ -528,6 +534,33 @@ function LookTuneHome() {
         <div className="space-y-4">
           <section className="panel p-4">
             <div className="mb-2 flex items-center justify-between gap-2">
+              <span className="text-[13px] font-semibold text-ink">A7C Adobe Base</span>
+              <Badge tone="info">个人风格起点</Badge>
+            </div>
+            <p className="text-[11.5px] leading-relaxed text-dim">
+              以 <span className="font-mono text-ink">Sony ILCE-7C Adobe Standard</span> 作为统一底片，
+              在它上面做专业预调、参考图风格模拟或导入参考图，再烘焙成新的个人风格 Look。
+            </p>
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={!adobeBase || Boolean(busy)}
+                onClick={() => adobeBase && pickLibrary(adobeBase)}
+              >
+                {adobeBase && busy === `lib:${adobeBase.id}` ? <Spinner className="h-3.5 w-3.5" /> : <IconSliders className="h-3.5 w-3.5" />}
+                从 Adobe Base 新建风格
+              </button>
+              {!adobeBase ? (
+                <span className="text-[11px] text-faint">
+                  {looksLoading ? '正在定位 Adobe Standard…' : '素材库中未找到 Adobe Standard'}
+                </span>
+              ) : null}
+            </div>
+          </section>
+
+          <section className="panel p-4">
+            <div className="mb-2 flex items-center justify-between gap-2">
               <span className="text-[13px] font-semibold text-ink">上传已有 Look 包</span>
               <Badge tone="info">.bin · v1 / v2</Badge>
             </div>
@@ -737,8 +770,12 @@ function LookTuneWorkspace({ draftId, onOpenNav }) {
   const [showHistogram, setShowHistogram] = useState(true)
   const [showGamma, setShowGamma] = useState(false)
   const [scopePos, setScopePos] = useState(null)
+  const [refFile, setRefFile] = useState(null)
+  const [refUrl, setRefUrl] = useState('')
+  const [refBusy, setRefBusy] = useState(false)
   const scopePanelRef = useRef(null)
   const previewStageRef = useRef(null)
+  const refInputRef = useRef(null)
   const [viewMode, setViewMode] = useState('split')
   const [saveState, setSaveState] = useState('idle')
   const [saveError, setSaveError] = useState('')
@@ -1018,6 +1055,39 @@ function LookTuneWorkspace({ draftId, onOpenNav }) {
   const resetControl = () => {
     if (!draftRef.current || locked) return
     applyControls(defaultResetControls(draftRef.current, cfg))
+  }
+
+  const handleRefSelect = (e) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file) return
+    if (!/\.(jpe?g|png|webp|bmp)$/i.test(file.name || '') && !/^image\//i.test(file.type || '')) {
+      toast.error('参考图支持 JPG / PNG / WebP / BMP')
+      return
+    }
+    if (file.size > 24 * 1024 * 1024) {
+      toast.error('参考图不能超过 24 MB')
+      return
+    }
+    if (refUrl) URL.revokeObjectURL(refUrl)
+    setRefFile(file)
+    setRefUrl(URL.createObjectURL(file))
+  }
+
+  const runStyleSimulation = async () => {
+    if (!refFile || refBusy || locked) return
+    setRefBusy(true)
+    try {
+      const res = await studioStyleSimulate(draftId, refFile)
+      const cur = controlsRef.current
+      if (!cur || !res?.adj) return
+      applyControls({ ...cur, adj: res.adj })
+      toast.success('已根据参考图生成初始调色，可继续手动微调')
+    } catch (e) {
+      toast.error(e.message || '参考图风格分析失败')
+    } finally {
+      setRefBusy(false)
+    }
   }
 
   const baseGamma = draft?.look?.base?.gamma96 || []
@@ -1442,6 +1512,66 @@ function LookTuneWorkspace({ draftId, onOpenNav }) {
                 ))}
               </div>
             ) : null}
+            <section className="panel space-y-2 p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <IconWand className="h-3.5 w-3.5 text-accent" />
+                  <span className="text-[13px] font-semibold text-ink">参考图风格模拟</span>
+                </div>
+                <Badge tone="info">AI 初调</Badge>
+              </div>
+              <p className="text-[10.5px] leading-relaxed text-faint">
+                上传一张参考风格图，从源 Base Look 的渲染样本中匹配影调、色偏、饱和度与阴影/高光色调，生成初始调色参数；结果可继续手动微调并实时预览。
+              </p>
+              <div className="flex items-center gap-2">
+                <input
+                  ref={refInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp,image/bmp"
+                  className="hidden"
+                  onChange={handleRefSelect}
+                />
+                {refUrl ? (
+                  <img
+                    src={refUrl}
+                    alt="风格参考图"
+                    className="h-12 w-16 shrink-0 rounded border border-line object-cover"
+                  />
+                ) : (
+                  <div className="flex h-12 w-16 shrink-0 items-center justify-center rounded border border-dashed border-line2 text-faint">
+                    <IconImage className="h-4 w-4" />
+                  </div>
+                )}
+                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    className="btn px-2 py-1 text-[11px]"
+                    onClick={() => refInputRef.current?.click()}
+                    disabled={refBusy || locked}
+                  >
+                    <IconUpload className="h-3 w-3" />
+                    {refFile ? '更换参考图' : '选择参考图'}
+                  </button>
+                  {refFile ? (
+                    <button
+                      type="button"
+                      className="btn-primary px-2 py-1 text-[11px]"
+                      onClick={runStyleSimulation}
+                      disabled={refBusy || locked}
+                    >
+                      {refBusy ? <Spinner className="h-3 w-3" /> : <IconWand className="h-3 w-3" />}
+                      {refBusy ? '分析中…' : 'AI 初步模拟'}
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+              {refFile ? (
+                <div className="truncate text-[10.5px] text-faint" title={refFile.name}>
+                  参考图：{refFile.name}
+                </div>
+              ) : null}
+            </section>
+
             <section className="panel p-4">
             <div className="mb-3 flex items-center justify-between gap-2">
               <div>

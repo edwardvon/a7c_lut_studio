@@ -474,6 +474,21 @@ class StudioService:
     def _look_recipe_for_draft(self, draft: dict, controls=None) -> dict:
         return self._look_bake_for_draft(draft, controls)["recipe"]
 
+    def simulate_style_from_reference(self, draft_id: str, filename: str, data: bytes) -> dict:
+        draft = self.get_draft(draft_id)
+        source = draft.get("source") or {}
+        if source.get("format") != "look":
+            raise StudioError(400, "bad_request", "只有 Look 微调草稿支持参考图风格模拟")
+        base = (draft.get("look") or {}).get("base")
+        if not isinstance(base, dict):
+            raise StudioError(422, "bad_look", "Look 微调草稿缺少源配方")
+        from . import style_match as SM
+        try:
+            result = SM.simulate(base, data, filename)
+        except ValueError as exc:
+            raise StudioError(422, "bad_image", str(exc)) from exc
+        return result
+
     def render_look_preview(self, draft_id: str, body: dict) -> dict:
         draft = self.get_draft(draft_id)
         if not isinstance(body, dict):

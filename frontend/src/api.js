@@ -276,3 +276,12 @@ export function studioLookPreview(id, body, opts = {}) {
     signal: opts.signal,
   })
 }
+
+export async function studioStyleSimulate(draftId, file) {
+  const buf = await file.arrayBuffer()
+  return apiFetch(`/api/studio/style/simulate?draft_id=${encodeURIComponent(draftId)}&filename=${encodeURIComponent(file.name || 'reference.png')}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body: buf,
+  })
+}
