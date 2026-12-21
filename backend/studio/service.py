@@ -129,6 +129,7 @@ class StudioService:
                 "train": True,
                 "approve": True,
                 "v1_export": True,
+                "look_tune": True,
             },
         }
 
@@ -266,6 +267,240 @@ class StudioService:
         draft = self.drafts.create(filename, data, report, sha256)
         return {"valid": True, "report": report, "draft": draft}
 
+    # ---------------- 已有 Look 微调（不走训练拟合） ----------------
+    @staticmethod
+    def _safe_bin_name(filename: str) -> str:
+        raw = str(filename or "").replace("\\", "/")
+        base = Path(raw).name.strip()
+        if not base.lower().endswith(".bin"):
+            raise StudioError(400, "bad_name", "只支持上传 ZVLOOK01 .bin 包")
+        if not base or len(base.encode("utf-8")) > 160:
+            raise StudioError(400, "bad_name", "文件名过长或为空")
+        safe = "".join(
+            "_" if (ord(ch) < 32 or ch in '<>:"/\\|?*') else ch for ch in base).strip(" .")
+        if not safe.lower().endswith(".bin"):
+            safe = (safe or "look") + ".bin"
+        return safe
+
+    def _taken_look_ids(self) -> set[str]:
+        used: set[str] = set()
+        try:
+            for item in self.drafts.list_summaries():
+                lid = (item.get("meta") or {}).get("look_id")
+                if lid:
+                    used.add(lid)
+        except Exception:
+            pass
+        if self.store is not None:
+            try:
+                for item in self.store.list_looks():
+                    lid = item.get("look_id")
+                    if lid:
+                        used.add(lid)
+            except Exception:
+                pass
+        return used
+
+    @staticmethod
+    def _fit_suffix(base: str, suffix: str, max_bytes: int = 31) -> str:
+        head = (base or "look").strip() or "look"
+        while head and len((head + suffix).encode("utf-8")) > max_bytes:
+            head = head[:-1]
+        return (head or "look") + suffix
+
+    def _unique_tune_look_id(self, base_id: str) -> str:
+        used = self._taken_look_ids()
+        cand = self._fit_suffix(base_id, "-tune")
+        if cand not in used:
+            return cand
+        n = 2
+        while True:
+            cand = self._fit_suffix(base_id, f"-tune{n}")
+            if cand not in used:
+                return cand
+            n += 1
+
+    @staticmethod
+    def _tune_look_name(base_name: str) -> str:
+        name = str(base_name or "").strip() or "look"
+        suffix = " 微调"
+        while name and len((name + suffix).encode("utf-8")) > 63:
+            name = name[:-1]
+        return (name or "look") + suffix
+
+    def _create_look_draft(self, recipe: dict, filename: str, sha256: str,
+                           origin: dict, source_version: int) -> dict:
+        from . import look_edit as LE
+        canon = LE.canonical_recipe(recipe)
+        origin = {**origin, "filename": filename}
+        meta_seed = {
+            "look_id": self._unique_tune_look_id(canon["id"]),
+            "look_name": self._tune_look_name(canon["name"]),
+            "short_code": "",
+            "revision": 1,
+        }
+        controls = LE.default_controls(canon)
+        report = LE.build_report(canon, origin, source_version)
+        try:
+            draft = self.drafts.create_look(
+                filename, canon, report, sha256, meta_seed, controls, origin)
+        except ValueError as exc:
+            raise StudioError(400, "bad_look", str(exc)) from exc
+        return {"valid": True, "report": report, "draft": draft}
+
+    def import_look_from_library(self, look_db_id) -> dict:
+        if self.store is None:
+            raise StudioError(503, "store_unavailable", "素材库不可用")
+        try:
+            lid = int(look_db_id)
+        except (TypeError, ValueError) as exc:
+            raise StudioError(400, "bad_request", "look_id 必须是整数") from exc
+        from store import StoreError
+        try:
+            look = self.store.get_look(lid)
+        except StoreError as exc:
+            raise StudioError(404, "not_found", str(exc)) from exc
+        recipe = look.get("recipe") or look.get("recipe_json")
+        if not isinstance(recipe, dict):
+            raise StudioError(422, "bad_look", "素材库 Look 缺少配方")
+        from . import look_edit as LE
+        try:
+            canon = LE.canonical_recipe(recipe)
+        except ValueError as exc:
+            raise StudioError(422, "bad_look", str(exc)) from exc
+        source_version = 2 if "coef24" in recipe else 1
+        filename = f"{canon['name']}.bin"
+        origin = {
+            "kind": "library",
+            "library_look_id": lid,
+            "pack_id": look.get("pack_id"),
+            "pack_name": look.get("pack_name"),
+            "pack_version": look.get("pack_version"),
+            "slot": look.get("slot"),
+            "source_version": source_version,
+            "source_look_id": canon["id"],
+            "source_name": canon["name"],
+            "source_revision": canon["revision"],
+        }
+        return self._create_look_draft(
+            canon, filename, LE.recipe_sha256(canon), origin, source_version)
+
+    def inspect_look_bundle(self, filename: str, data: bytes) -> dict:
+        safe = self._safe_bin_name(filename)
+        if not data:
+            raise StudioError(400, "bad_request", "上传文件内容为空")
+        if len(data) > 64 * 1024 * 1024:
+            raise StudioError(413, "too_large", "Look 包不能超过 64 MB")
+        try:
+            info = B.parse_bundle(data)
+        except B.BundleError as exc:
+            raise StudioError(422, "bad_pack", f"无法解析 Look 包：{exc}") from exc
+        return {
+            "filename": safe,
+            "size": info["size"],
+            "version": info["version"],
+            "count": info["count"],
+            "digest": info["digest"],
+            "entries": [
+                {
+                    "slot": e["slot"],
+                    "id": e["id"],
+                    "name": e["name"],
+                    "code": e["code"],
+                    "revision": e["revision"],
+                    "grid_enabled": e["grid_enabled"],
+                    "is_v2": e["is_v2"],
+                    "defaults": e["recipe"]["defaults"],
+                }
+                for e in info["entries"]
+            ],
+        }
+
+    def import_look_upload(self, filename: str, data: bytes, slot=None) -> dict:
+        safe = self._safe_bin_name(filename)
+        if not data:
+            raise StudioError(400, "bad_request", "上传文件内容为空")
+        if len(data) > 64 * 1024 * 1024:
+            raise StudioError(413, "too_large", "Look 包不能超过 64 MB")
+        try:
+            info = B.parse_bundle(data)
+        except B.BundleError as exc:
+            raise StudioError(422, "bad_pack", f"无法解析 Look 包：{exc}") from exc
+        entries = info["entries"]
+        idx = 0
+        if slot not in (None, ""):
+            try:
+                slot_num = int(slot)
+            except (TypeError, ValueError) as exc:
+                raise StudioError(400, "bad_request", "slot 必须是整数") from exc
+            if not 1 <= slot_num <= len(entries):
+                raise StudioError(400, "bad_request", f"slot 需在 1..{len(entries)}")
+            idx = slot_num - 1
+        elif len(entries) > 1:
+            raise StudioError(400, "bad_request", "该包包含多个 Look，请先选择要微调的槽位")
+        entry = entries[idx]
+        from . import look_edit as LE
+        try:
+            canon = LE.canonical_recipe(entry["recipe"])
+        except ValueError as exc:
+            raise StudioError(422, "bad_look", str(exc)) from exc
+        origin = {
+            "kind": "upload",
+            "pack_version": info["version"],
+            "slot": entry["slot"],
+            "source_version": info["version"],
+            "source_look_id": canon["id"],
+            "source_name": canon["name"],
+            "source_revision": canon["revision"],
+        }
+        return self._create_look_draft(
+            canon, safe, info["sha256"], origin, info["version"])
+
+    def _look_recipe_for_draft(self, draft: dict, controls=None) -> dict:
+        source = draft.get("source") or {}
+        if source.get("format") != "look":
+            raise StudioError(400, "bad_request", "只有 Look 微调草稿支持该操作")
+        look = draft.get("look") or {}
+        base = look.get("base")
+        if not isinstance(base, dict):
+            raise StudioError(422, "bad_look", "Look 微调草稿缺少源配方")
+        from . import look_edit as LE
+        use_controls = controls if controls is not None else look.get("controls")
+        try:
+            return LE.effective_recipe(base, use_controls, draft.get("meta") or {})
+        except ValueError as exc:
+            raise StudioError(400, "bad_look", str(exc)) from exc
+
+    def render_look_preview(self, draft_id: str, body: dict) -> dict:
+        draft = self.get_draft(draft_id)
+        if not isinstance(body, dict):
+            raise StudioError(400, "bad_request", "请求体必须是 JSON 对象")
+        look = draft.get("look") or {}
+        base = look.get("base")
+        if not isinstance(base, dict):
+            raise StudioError(422, "bad_look", "Look 微调草稿缺少源配方")
+        controls = body.get("controls") if "controls" in body else look.get("controls")
+        recipe = self._look_recipe_for_draft(draft, controls)
+        image = body.get("image") or {}
+        kind = image.get("kind", "builtin") if isinstance(image, dict) else ""
+        if kind == "custom":
+            frame_id = str(image.get("id") or "") if isinstance(image, dict) else ""
+            if not frame_id.startswith("custom:"):
+                raise StudioError(400, "bad_request", "自定义样张 ID 不合法")
+            from . import training as T
+            try:
+                assets = T.ensure_frame_assets(frame_id)
+            except T.TrainingError as exc:
+                raise StudioError(404, "not_found", str(exc)) from exc
+            return self.preview.render_look(
+                draft_id, draft, base, recipe,
+                frame_assets={"id": frame_id, "preview": assets["preview"],
+                              "raw_linear": assets["raw_linear"]})
+        if kind != "builtin":
+            raise StudioError(400, "bad_request", "预览仅支持内置或自定义 RAW 样张")
+        builtin_id = str(image.get("id") or "iso100") if isinstance(image, dict) else "iso100"
+        return self.preview.render_look(draft_id, draft, base, recipe, builtin_id=builtin_id)
+
     # ---------------- 自定义 RAW 帧 ----------------
     def _safe_arw_name(self, filename: str) -> str:
         raw = str(filename or "").replace("\\", "/")
@@ -363,6 +598,8 @@ class StudioService:
             raise StudioError(400, "bad_request", "mode 只能是 precise 或 quick")
         source = draft.get("source") or {}
         fmt = source.get("format")
+        if fmt == "look":
+            raise StudioError(400, "bad_request", "Look 微调草稿无需训练拟合，可直接微调后入库/导出")
         advanced_raw = body.get("advanced")
         advanced: dict = {}
         if mode == "quick":
@@ -653,6 +890,16 @@ class StudioService:
             folder = self.drafts.draft_dir(draft_id)
         except DraftNotFound as exc:
             raise StudioError(404, "not_found", str(exc)) from exc
+        if (draft.get("source") or {}).get("format") == "look":
+            recipe = self._look_recipe_for_draft(draft)
+            meta = draft.get("meta") or {}
+            try:
+                bundle = B.build_bundle([recipe], version=1 if fmt == "v1" else 2)
+            except (B.BundleError, ValueError) as exc:
+                raise StudioError(422, "export_failed", f"生成 {fmt} 包失败：{exc}") from exc
+            safe = "".join(c for c in str(meta.get("look_id") or "look")
+                           if c.isascii() and (c.isalnum() or c in "._-")).strip("._-") or "look"
+            return {"data": bundle, "filename": f"{safe}_{fmt}.bin", "format": fmt}
         path = folder / "result" / "result.json"
         if not path.is_file():
             raise StudioError(404, "no_result", "尚无训练结果，无法导出")
@@ -671,6 +918,88 @@ class StudioService:
         return {"data": bundle, "filename": f"{safe}_{fmt}.bin", "format": fmt}
 
     # ---------------- 验收入库 ----------------
+    def _approve_look_draft(self, draft: dict, draft_id: str, body: dict) -> dict:
+        from . import look_edit as LE
+        look = draft.get("look") or {}
+        meta = draft.get("meta") or {}
+        try:
+            meta = C.validate_meta(
+                meta, fallback_stem=Path((draft.get("source") or {}).get("filename") or "look").stem)
+            recipe = LE.effective_recipe(look.get("base"), look.get("controls"), meta)
+        except ValueError as exc:
+            raise StudioError(400, "bad_look", f"Look 参数不合法：{exc}") from exc
+        quality = LE.look_quality(recipe)
+        try:
+            bundle = B.build_bundle([recipe], version=2)
+        except (B.BundleError, ValueError) as exc:
+            raise StudioError(422, "bad_pack", f"生成入库包失败：{exc}") from exc
+        raw_name = body.get("pack_name")
+        if raw_name is None or not str(raw_name).strip():
+            derived = "".join(
+                ch if (ch.isascii() and (ch.isalnum() or ch in "._-")) else "_"
+                for ch in str(meta.get("look_name") or "")
+            ).strip("._-")
+            pack_name = derived[:56] if derived else "tune_" + str(meta.get("look_id") or "look")
+            pack_name = pack_name.rstrip(".")
+        else:
+            pack_name = str(raw_name).strip()
+        from store import StoreError, validate_pack_name
+        err = validate_pack_name(pack_name)
+        if err:
+            raise StudioError(400, "bad_name", f"包名不合法：{err}")
+        approved_at = _now()
+        origin = dict(look.get("origin") or {})
+        meta_info = {
+            "schema": "studio-look/1",
+            "draft_id": draft_id,
+            "look_id": meta.get("look_id"),
+            "display_name": meta.get("look_name"),
+            "revision": meta.get("revision"),
+            "source": {
+                k: (draft.get("source") or {}).get(k)
+                for k in ("filename", "format", "size", "sha256")
+            },
+            "input_domain": "look",
+            "pre_adjust": None,
+            "mode": "tune",
+            "mode_label": "Look 微调",
+            "trained_at": None,
+            "duration_ms": None,
+            "replay_passed": True,
+            "quality": quality,
+            "forced_approval": False,
+            "forced_warnings": [],
+            "metrics": {},
+            "recipe": {
+                "matrix": recipe["matrix"],
+                "gamma96": recipe["gamma96"],
+                "coef8": LE.model_coef8_from_recipe(recipe),
+                "grid_stats": quality.get("stats"),
+                "fit": None,
+            },
+            "training": {},
+            "look_source": origin,
+            "approved_at": approved_at,
+        }
+        try:
+            imported = self.store.import_pack(
+                bundle, pack_name + ".bin", source="studio", meta=meta_info)
+        except B.BundleError as exc:
+            raise StudioError(422, "bad_pack", str(exc)) from exc
+        except StoreError as exc:
+            raise StudioError(400, "bad_request", str(exc)) from exc
+        pack = imported["pack"]
+        res_meta = {
+            "mode": "tune",
+            "mode_label": "Look 微调",
+            "pack": pack,
+            "pack_name": pack_name,
+            "approved_at": approved_at,
+            "quality": quality,
+        }
+        updated = self.drafts.set_fields(draft_id, status="approved", result=res_meta)
+        return {"pack": pack, "duplicate": imported["duplicate"], "draft": updated}
+
     def approve_draft(self, draft_id: str, body: dict) -> dict:
         if self.store is None:
             raise StudioError(503, "store_unavailable", "素材库不可用")
@@ -686,6 +1015,8 @@ class StudioService:
             folder = self.drafts.draft_dir(draft_id)
         except DraftNotFound as exc:
             raise StudioError(404, "not_found", str(exc)) from exc
+        if (draft.get("source") or {}).get("format") == "look":
+            return self._approve_look_draft(draft, draft_id, body)
         result_path = folder / "result" / "result.json"
         if not result_path.is_file():
             raise StudioError(409, "no_result", "尚无训练结果，无法入库")

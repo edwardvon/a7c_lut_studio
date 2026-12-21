@@ -155,6 +155,7 @@ export default function PreAdjustPanel({
   value = {},
   onChange,
   disabled = false,
+  strengthLabel = '强度（与未预调目标混合）',
 }) {
   const tabs = useMemo(() => groups.filter((g) => g.key !== 'effect'), [groups])
   const [activeGroup, setActiveGroup] = useState(() => tabs[0]?.key || 'tone')
@@ -340,7 +341,7 @@ export default function PreAdjustPanel({
       {strengthDef ? (
         <div className="border-t border-line pt-3">
           <SliderRow
-            def={{ ...strengthDef, label: '强度（与未预调目标混合）' }}
+            def={{ ...strengthDef, label: strengthLabel }}
             value={current(strengthDef.key)}
             changed={isChanged(strengthDef)}
             onChange={(v) => setDef(strengthDef, v)}

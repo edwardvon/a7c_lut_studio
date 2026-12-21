@@ -19,6 +19,8 @@ from urllib.parse import quote
 import numpy as np
 from PIL import Image
 
+import render as R
+
 from . import config as C
 from .dcp_render import DcpProfile, PROPHOTO_TO_SRGB, SRGB_TO_PROPHOTO, srgb_decode, srgb_encode
 from .errors import StudioError
@@ -182,6 +184,9 @@ class StudioPreviewService:
         self._cubes: "OrderedDict[str, tuple]" = OrderedDict()
         self._profiles: "OrderedDict[str, DcpProfile]" = OrderedDict()
         self._origs: "OrderedDict[str, tuple]" = OrderedDict()
+        self._look_inputs: "OrderedDict[str, np.ndarray]" = OrderedDict()
+        self._look_bases: "OrderedDict[tuple, np.ndarray]" = OrderedDict()
+        self._look_afters: "OrderedDict[tuple, np.ndarray]" = OrderedDict()
 
     # ---------------- 缓存 ----------------
     @staticmethod
@@ -382,6 +387,100 @@ class StudioPreviewService:
                     "diff": f"/api/studio/preview/{pid}/diff",
                 },
             }
+
+    def render_look(self, draft_id: str, draft: dict, base_recipe: dict, recipe: dict,
+                    builtin_id: str | None = None,
+                    frame_assets: dict | None = None) -> dict:
+        """已有 Look 微调预览：before=源 Look，after=微调后 Look，均走机内前向模型。"""
+        from . import look_edit as LE
+        if frame_assets is not None:
+            image_id = str(frame_assets["id"])
+            raw_npz = Path(frame_assets["raw_linear"])
+            image_key = f"frame:{image_id}"
+        else:
+            bid = str(builtin_id or "iso100")
+            _png, raw_npz = self._builtin_paths(bid)
+            image_id = bid
+            image_key = f"builtin:{bid}"
+        t0 = time.time()
+        with self._lock:
+            raw = self._look_inputs.get(image_key)
+            if raw is None:
+                if not raw_npz.is_file():
+                    raise StudioError(404, "not_found", "预览帧线性缓存缺失")
+                try:
+                    arr = np.asarray(np.load(str(raw_npz))["arr"], dtype=np.float32)
+                except Exception as exc:
+                    raise StudioError(422, "bad_frame", f"读取预览帧失败：{exc}") from exc
+                if arr.ndim != 3 or arr.shape[2] != 3:
+                    raise StudioError(422, "bad_frame", "预览帧线性缓存格式错误")
+                raw = arr
+                self._lru_put(self._look_inputs, image_key, raw, ORIG_CACHE_MAX)
+            else:
+                self._look_inputs.move_to_end(image_key)
+            h, w = raw.shape[:2]
+            try:
+                base_sha = LE.recipe_sha256(base_recipe)
+                recipe_sha = LE.recipe_sha256(recipe)
+            except Exception as exc:
+                raise StudioError(422, "bad_look", f"Look 参数无法渲染：{exc}") from exc
+            base_key = (image_key, base_sha)
+            before_u8 = self._look_bases.get(base_key)
+            if before_u8 is None:
+                try:
+                    base_look = LE.recipe_to_render_look(base_recipe)
+                    base_adj = R._clamp_adjust(LE.recipe_defaults(base_recipe))
+                    before_u8 = R._render_base(raw, base_look, base_adj, (h, w, 3))
+                except Exception as exc:
+                    raise StudioError(422, "bad_look", f"Look 参数无法渲染：{exc}") from exc
+                self._lru_put(self._look_bases, base_key, before_u8, 6)
+            else:
+                self._look_bases.move_to_end(base_key)
+            after_key = (image_key, recipe_sha)
+            after_u8 = self._look_afters.get(after_key)
+            if after_u8 is None:
+                try:
+                    edit_look = LE.recipe_to_render_look(recipe)
+                    edit_adj = R._clamp_adjust(LE.recipe_defaults(recipe))
+                    after_u8 = R._render_base(raw, edit_look, edit_adj, (h, w, 3))
+                except Exception as exc:
+                    raise StudioError(422, "bad_look", f"Look 参数无法渲染：{exc}") from exc
+                self._lru_put(self._look_afters, after_key, after_u8, 12)
+            else:
+                self._look_afters.move_to_end(after_key)
+            before_png = _png_bytes(before_u8)
+            after_png = _png_bytes(after_u8)
+            pid = uuid.uuid4().hex
+            self._results[pid] = {
+                "before": before_png,
+                "after": after_png,
+                "before_arr": before_u8,
+                "after_arr": after_u8,
+                "diff": None,
+                "width": int(w),
+                "height": int(h),
+                "at": time.time(),
+            }
+            self._results.move_to_end(pid)
+            while len(self._results) > RESULT_CACHE_MAX:
+                self._results.popitem(last=False)
+        elapsed = int(round((time.time() - t0) * 1000))
+        return {
+            "preview_id": pid,
+            "image_id": image_id,
+            "format": "look",
+            "width": int(w),
+            "height": int(h),
+            "elapsed_ms": elapsed,
+            "histogram": _histogram(after_u8),
+            "effective": LE.effective_payload(recipe),
+            "quality": LE.look_quality(recipe),
+            "urls": {
+                "before": f"/api/studio/preview/{pid}/before",
+                "after": f"/api/studio/preview/{pid}/after",
+                "diff": f"/api/studio/preview/{pid}/diff",
+            },
+        }
 
     def get_png(self, pid: str, kind: str) -> bytes:
         if kind not in ("before", "after", "diff"):

@@ -1,6 +1,7 @@
 """滤镜工坊草稿存储：data/drafts/<uuid>/ 下的 draft.json + 源文件。"""
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -211,6 +212,45 @@ class DraftStore:
             self._write_json(folder / "draft.json", draft)
             return draft
 
+    def create_look(self, filename: str, recipe: dict, report: dict, sha256: str,
+                    meta: dict, controls: dict, origin: dict) -> dict:
+        """创建「已有 Look 微调」草稿：源配方以 JSON 落盘，初始不进入训练流程。"""
+        draft_id = uuid.uuid4().hex
+        payload = json.dumps(recipe, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
+        with self._lock:
+            folder = self._dir(draft_id)
+            folder.mkdir(parents=True, exist_ok=False)
+            stored_name = "source.look.json"
+            (folder / stored_name).write_bytes(payload)
+            now = _now()
+            draft = {
+                "id": draft_id,
+                "status": "preview",
+                "created_at": now,
+                "updated_at": now,
+                "source": {
+                    "filename": filename,
+                    "format": "look",
+                    "size": len(payload),
+                    "sha256": sha256,
+                    "stored_name": stored_name,
+                },
+                "report": report,
+                "meta": validate_meta(meta, fallback_stem=Path(filename).stem or "look"),
+                "input_domain": None,
+                "pre_adjust": {},
+                "look": {
+                    "schema": controls.get("schema"),
+                    "base": recipe,
+                    "controls": controls,
+                    "origin": origin,
+                },
+                "training": None,
+                "result": None,
+            }
+            self._write_json(folder / "draft.json", draft)
+            return draft
+
     # ---------------- 复制 ----------------
     def _unique_look_id(self, base: str, exclude_id: str) -> str:
         used = set()
@@ -278,6 +318,13 @@ class DraftStore:
                     "training": None,
                     "result": None,
                 }
+                if src.get("look"):
+                    look_copy = copy.deepcopy(src["look"])
+                    origin = dict(look_copy.get("origin") or {})
+                    if origin:
+                        origin["copied_from"] = draft_id
+                        look_copy["origin"] = origin
+                    draft["look"] = look_copy
                 self._write_json(dst_dir / "draft.json", draft)
                 return draft
 
@@ -285,7 +332,7 @@ class DraftStore:
     def update(self, draft_id: str, patch: dict) -> dict:
         if not isinstance(patch, dict):
             raise ValueError("请求体必须是 JSON 对象")
-        allowed = {"meta", "pre_adjust", "input_domain"}
+        allowed = {"meta", "pre_adjust", "input_domain", "look_controls"}
         unknown = set(patch) - allowed
         if unknown:
             raise ValueError(f"不支持更新的字段：{', '.join(sorted(unknown))}")
@@ -327,8 +374,21 @@ class DraftStore:
                 raw = patch["pre_adjust"]
                 if not isinstance(raw, dict):
                     raise ValueError("pre_adjust 必须是对象")
+                if fmt == "look":
+                    raise ValueError("Look 微调草稿不使用 pre_adjust，请调整 look_controls")
                 merged_pre = {**(draft.get("pre_adjust") or {}), **raw}
                 draft["pre_adjust"] = normalize_pre_adjust(merged_pre)
+
+            if "look_controls" in patch:
+                if fmt != "look":
+                    raise ValueError("只有 Look 微调草稿支持 look_controls")
+                look = dict(draft.get("look") or {})
+                base = look.get("base")
+                if not isinstance(base, dict):
+                    raise ValueError("Look 微调草稿缺少源配方")
+                from .look_edit import normalize_controls
+                look["controls"] = normalize_controls(patch["look_controls"], base)
+                draft["look"] = look
 
             draft["updated_at"] = _now()
             self._write_json(self._dir(draft_id) / "draft.json", draft)

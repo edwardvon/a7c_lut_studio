@@ -10,6 +10,7 @@ import CameraConnectForm from './components/CameraConnectForm.jsx'
 import { Modal } from './components/ui.jsx'
 import PreviewPage from './pages/PreviewPage.jsx'
 import StudioPage from './pages/StudioPage.jsx'
+import LookTunePage from './pages/LookTunePage.jsx'
 import CameraPage from './pages/CameraPage.jsx'
 import LibraryPage from './pages/LibraryPage.jsx'
 import BuildPage from './pages/BuildPage.jsx'
@@ -59,6 +60,8 @@ function Shell() {
             <Route path="/" element={<Navigate to="/preview" replace />} />
             <Route path="/preview" element={<PreviewPage />} />
             <Route path="/studio" element={<StudioPage />} />
+            <Route path="/studio/look" element={<LookTunePage />} />
+            <Route path="/studio/look/:draftId" element={<LookTunePage />} />
             <Route path="/camera" element={<CameraPage />} />
             <Route path="/library" element={<LibraryPage />} />
             <Route path="/build" element={<BuildPage />} />

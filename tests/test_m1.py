@@ -803,5 +803,284 @@ class StudioHttpM1Tests(unittest.TestCase):
         self.assertEqual(status, 400)
 
 
+class LookTuneTests(unittest.TestCase):
+    @staticmethod
+    def _recipe(look_id="base-look", name="基础 Look", revision=1, grid=False):
+        import numpy as np
+        params = neutral_params(
+            grid_enabled=grid,
+            grid_1620=F.pack_grid(np.zeros((405, 3), dtype=int)) if grid else [])
+        return T.make_recipe(params, {"look_id": look_id, "look_name": name, "revision": revision})
+
+    def test_look_edit_controls_and_validation(self):
+        import numpy as np
+        from studio import look_edit as LE
+        recipe = self._recipe(grid=True)
+        base_ctrl = LE.default_controls(recipe)
+        eff = LE.effective_recipe(recipe, base_ctrl)
+        self.assertEqual(LE.recipe_sha256(eff), LE.recipe_sha256(recipe))
+        self.assertEqual(LE.model_coef8_from_recipe(eff),
+                         LE.model_coef8_from_recipe(recipe))
+        # 专业预调风格：影调/色彩/曲线 + 默认参数
+        grade = {
+            **base_ctrl["grade"],
+            "exposure": 0.5, "contrast": 30, "highlights": -20, "shadows": 20,
+            "whites": -10, "blacks": 15, "fade": 10, "temperature": 20, "tint": -10,
+            "vibrance": 30, "saturation": 15, "hue": 10, "strength": 100,
+            "curves": {"rgb": [[0.0, 0.0], [0.5, 0.6], [1.0, 1.0]]},
+        }
+        ctrl = {
+            **base_ctrl,
+            "grade": grade,
+            "defaults": {"contrast": 2, "highlights": -1, "shadows": 2,
+                         "saturation": 1, "fade": 1, "strength10": 9},
+        }
+        eff2 = LE.effective_recipe(recipe, ctrl)
+        self.assertNotEqual(eff2["matrix"], recipe["matrix"])
+        self.assertNotEqual(eff2["gamma96"], recipe["gamma96"])
+        self.assertTrue(all(eff2["gamma96"][i] <= eff2["gamma96"][i + 1]
+                            for i in range(95)))
+        self.assertEqual(eff2["defaults"]["contrast"], 2)
+        self.assertEqual(eff2["defaults"]["strength10"], 9)
+        self.assertEqual(eff2["grid_enabled"], True)
+        self.assertEqual(eff2["grid_1620"], recipe["grid_1620"])
+        # 强度混合：0 完全回到源 Look，50 介于中间
+        half = {**ctrl, "grade": {**grade, "strength": 50}}
+        zero = {**ctrl, "grade": {**grade, "strength": 0}}
+        eff_half = LE.effective_recipe(recipe, half)
+        eff_zero = LE.effective_recipe(recipe, zero)
+        self.assertEqual(eff_zero["matrix"], recipe["matrix"])
+        self.assertEqual(eff_zero["gamma96"], recipe["gamma96"])
+        self.assertNotEqual(eff_half["matrix"], eff2["matrix"])
+        self.assertNotEqual(eff_half["matrix"], recipe["matrix"])
+        # RGB 主曲线确实改写 gamma96
+        no_curve = {**ctrl, "grade": {**grade, "curves": {"rgb": [[0, 0], [1, 1]]}}}
+        eff_nc = LE.effective_recipe(recipe, no_curve)
+        self.assertNotEqual(eff_nc["gamma96"], eff2["gamma96"])
+        # 手动矩阵覆盖优先于映射；coef8 覆盖写回模型域
+        mat = list(recipe["matrix"])
+        mat[0] = 1024
+        ctrl2 = {**ctrl, "matrix_override": mat,
+                 "coef8_override": [-61, -181, -113, -192, 97, 178, 48, 199]}
+        eff3 = LE.effective_recipe(recipe, ctrl2)
+        self.assertEqual(eff3["matrix"], mat)
+        self.assertEqual(LE.model_coef8_from_recipe(eff3),
+                         [-61, -181, -113, -192, 97, 178, 48, 199])
+        # 非法规格与越界校验
+        for bad in (
+            {"grade": {"unknown": 1}},
+            {"grade": {"exposure": "abc"}},
+            {"grade": {"curves": {"r": [[0, 0], [1, 1]]}}},
+            {"defaults": {"contrast": 1.5}},
+            {"matrix_override": [0] * 8},
+            {"coef8_override": [9999] * 8},
+        ):
+            with self.assertRaises(ValueError):
+                clean = LE.normalize_controls({**base_ctrl, **bad}, recipe)
+                LE.effective_recipe(recipe, clean)
+        # 归一化会夹取/量化范围
+        clamped = LE.normalize_controls(
+            {**base_ctrl, "grade": {"exposure": 9, "contrast": 999, "hue": -999,
+                                    "strength": 200, "fade": -5}}, recipe)
+        self.assertEqual(clamped["grade"]["exposure"], 3.0)
+        self.assertEqual(clamped["grade"]["contrast"], 100)
+        self.assertEqual(clamped["grade"]["hue"], -60)
+        self.assertEqual(clamped["grade"]["strength"], 100)
+        self.assertEqual(clamped["grade"]["fade"], 0)
+        # 旧 studio-look-tune/1（common/tone）草稿自动迁移
+        migrated = LE.normalize_controls({
+            "schema": "studio-look-tune/1",
+            "common": {"exposure": 0.5, "temperature": 10, "tint": 0, "vibrance": 25},
+            "tone": {"contrast": 20, "gamma": 1.0, "black": 30, "highlight": 15},
+            "defaults": {"contrast": 1, "highlights": 0, "shadows": 0,
+                         "saturation": 0, "fade": 0, "strength10": 8},
+            "matrix_override": None,
+            "coef8_override": None,
+        }, recipe)
+        self.assertEqual(migrated["schema"], LE.CONTROLS_SCHEMA)
+        self.assertEqual(migrated["grade"]["exposure"], 0.5)
+        self.assertEqual(migrated["grade"]["saturation"], 25)
+        self.assertEqual(migrated["grade"]["contrast"], 20)
+        self.assertEqual(migrated["grade"]["blacks"], -50)
+        self.assertEqual(migrated["grade"]["highlights"], -25)
+        self.assertEqual(migrated["defaults"]["strength10"], 8)
+        # 渲染结构
+        look = LE.recipe_to_render_look(eff2)
+        self.assertEqual(look["grid_enabled"], True)
+        self.assertEqual(look["model_coef8"], LE.model_coef8_from_recipe(recipe))
+        self.assertEqual(LE.recipe_defaults(eff2)["strength10"], 9)
+        self.assertEqual(LE.recipe_to_render_look(eff2)["gamma96"], eff2["gamma96"])
+
+    def test_service_look_tune_flow_upload_export_approve(self):
+        from studio import look_edit as LE
+        tmp = make_tmp_dir()
+        try:
+            store = S.Store(Path(tmp.name) / "store.db")
+            svc = StudioService(Path(tmp.name) / "drafts", store=store)
+            src_recipe = self._recipe(look_id="src-look", name="源 Look", revision=3, grid=True)
+            src_bundle = B.build_bundle([src_recipe], version=2)
+            store.import_pack(src_bundle, "src.bin", source="import")
+            look_db_id = store.list_looks()[0]["id"]
+            res = svc.import_look_from_library(look_db_id)
+            draft = res["draft"]
+            did = draft["id"]
+            self.assertEqual(draft["source"]["format"], "look")
+            self.assertEqual(draft["status"], "preview")
+            self.assertEqual(draft["meta"]["revision"], 1)
+            self.assertNotEqual(draft["meta"]["look_id"], "src-look")
+            self.assertTrue(draft["meta"]["look_id"].endswith("-tune"))
+            self.assertTrue(draft["meta"]["look_name"].endswith("微调"))
+            self.assertEqual(draft["look"]["origin"]["kind"], "library")
+            self.assertTrue(draft["report"]["valid"])
+            # 默认控件不改变源配方
+            eff0 = LE.effective_recipe(draft["look"]["base"], draft["look"]["controls"])
+            self.assertEqual(LE.recipe_sha256(eff0), LE.recipe_sha256(src_recipe))
+            # 修改控件并保存
+            ctrl = dict(draft["look"]["controls"])
+            ctrl["grade"] = {
+                **ctrl["grade"],
+                "exposure": 0.3, "temperature": 15, "tint": 0, "vibrance": 20,
+                "contrast": 25, "shadows": 15,
+            }
+            ctrl["defaults"] = {**ctrl["defaults"], "contrast": 2, "strength10": 9}
+            saved = svc.update_draft(did, {"look_controls": ctrl})
+            self.assertEqual(saved["look"]["controls"]["defaults"]["strength10"], 9)
+            # 预览（需要内置 RAW 缓存）
+            if builtin_ready():
+                pv = svc.render_look_preview(did, {
+                    "image": {"kind": "builtin", "id": "iso100"}})
+                self.assertEqual(pv["format"], "look")
+                self.assertTrue(pv["urls"]["after"])
+                self.assertEqual(pv["effective"]["defaults"]["strength10"], 9)
+                self.assertNotEqual(pv["effective"]["matrix"], src_recipe["matrix"])
+                for kind in ("before", "after", "diff"):
+                    png = svc.preview_png(pv["preview_id"], kind)
+                    self.assertTrue(png.startswith(b"\x89PNG"))
+            # 导出 v2 / v1
+            exp2 = svc.export_bundle(did, "v2")
+            info2 = B.parse_bundle(exp2["data"])
+            self.assertEqual(info2["version"], 2)
+            eff = LE.effective_recipe(src_recipe, ctrl, draft["meta"])
+            self.assertEqual(info2["entries"][0]["recipe"]["matrix"], eff["matrix"])
+            self.assertEqual(info2["entries"][0]["recipe"]["gamma96"], eff["gamma96"])
+            self.assertEqual(info2["entries"][0]["recipe"]["defaults"]["strength10"], 9)
+            exp1 = svc.export_bundle(did, "v1")
+            info1 = B.parse_bundle(exp1["data"])
+            self.assertEqual(info1["version"], 1)
+            self.assertEqual(info1["entries"][0]["gamma96"], eff["gamma96"])
+            # 入库为新 Look（meta mode=tune）
+            ap = svc.approve_draft(did, {"pack_name": "tuned_pack"})
+            meta_info = ap["pack"]["meta"]
+            self.assertEqual(meta_info["mode"], "tune")
+            self.assertEqual(meta_info["mode_label"], "Look 微调")
+            self.assertEqual(meta_info["recipe"]["matrix"], eff["matrix"])
+            self.assertEqual(ap["draft"]["status"], "approved")
+            self.assertEqual(ap["draft"]["result"]["pack_name"], "tuned_pack")
+            # 复制已入库微调草稿保留 base/controls/look，状态回到 preview
+            copied = svc.copy_draft(did)["draft"]
+            self.assertEqual(copied["status"], "preview")
+            self.assertEqual(copied["look"]["base"], draft["look"]["base"])
+            self.assertEqual(copied["look"]["controls"]["defaults"]["strength10"], 9)
+            # 上传播放：v1 包升级提示，多 Look 必须选槽位
+            up = svc.import_look_upload("legacy.bin", exp1["data"], 1)["draft"]
+            self.assertEqual(up["source"]["format"], "look")
+            self.assertEqual(up["report"]["summary"]["source_version"], 1)
+            self.assertTrue(any("v1" in w for w in up["report"]["warnings"]))
+            self.assertNotEqual(up["meta"]["look_id"], draft["meta"]["look_id"])
+            second = {**src_recipe, "id": "second-look", "name": "第二个"}
+            multi_bundle = B.build_bundle([src_recipe, second], version=2)
+            ins = svc.inspect_look_bundle("multi.bin", multi_bundle)
+            self.assertEqual(ins["count"], 2)
+            self.assertEqual([e["slot"] for e in ins["entries"]], [1, 2])
+            with self.assertRaises(StudioError) as ctx:
+                svc.import_look_upload("multi.bin", multi_bundle)
+            self.assertEqual(ctx.exception.status, 400)
+            up2 = svc.import_look_upload("multi.bin", multi_bundle, 2)["draft"]
+            self.assertEqual(up2["report"]["summary"]["look_id"], "second-look")
+            self.assertEqual(up2["look"]["origin"]["slot"], 2)
+            # 训练接口阻断
+            with self.assertRaises(StudioError) as ctx2:
+                svc._validate_training_request(draft, {"mode": "precise", "frames": []})
+            self.assertEqual(ctx2.exception.status, 400)
+        finally:
+            tmp.cleanup()
+
+    def test_look_tune_http_endpoints(self):
+        if not builtin_ready():
+            self.skipTest("缺少内置 RAW 预览缓存")
+        tmp = make_tmp_dir()
+        try:
+            store = S.Store(Path(tmp.name) / "store.db")
+            studio = StudioService(Path(tmp.name) / "drafts", store=store)
+            httpd = SRV.PlatformServer(("127.0.0.1", 0), SRV.Handler, store, studio)
+            port = httpd.server_address[1]
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{port}"
+
+            def req(method, path, data=None, headers=None, raw=False):
+                r = urllib.request.Request(base + path, data=data, method=method,
+                                           headers=headers or {})
+                try:
+                    with urllib.request.urlopen(r, timeout=60) as resp:
+                        body = resp.read()
+                        if raw:
+                            return resp.status, body, dict(resp.headers)
+                        return resp.status, json.loads(body.decode("utf-8"))
+                except urllib.error.HTTPError as exc:
+                    body = exc.read()
+                    if raw:
+                        return exc.code, body, dict(exc.headers)
+                    return exc.code, json.loads(body.decode("utf-8"))
+
+            recipe = self._recipe(look_id="http-look", name="HTTP Look", grid=False)
+            bundle = B.build_bundle([recipe], version=2)
+            store.import_pack(bundle, "http.bin", source="import")
+            look_db_id = store.list_looks()[0]["id"]
+            st, res = req("POST", "/api/studio/looks/from-library",
+                          json.dumps({"look_id": look_db_id}).encode(),
+                          {"Content-Type": "application/json"})
+            self.assertEqual(st, 200, res)
+            did = res["draft"]["id"]
+            ctrl = res["draft"]["look"]["controls"]
+            ctrl = {**ctrl, "grade": {**ctrl["grade"], "contrast": 25, "fade": 10},
+                    "defaults": {**ctrl["defaults"], "fade": 2}}
+            st, patched = req("PATCH", f"/api/studio/drafts/{did}",
+                              json.dumps({"look_controls": ctrl}).encode(),
+                              {"Content-Type": "application/json"})
+            self.assertEqual(st, 200, patched)
+            st, pv = req("POST", f"/api/studio/drafts/{did}/look-preview",
+                         json.dumps({"controls": ctrl,
+                                     "image": {"kind": "builtin", "id": "iso100"}}).encode(),
+                         {"Content-Type": "application/json"})
+            self.assertEqual(st, 200, pv)
+            self.assertEqual(pv["format"], "look")
+            st, png, _h = req("GET", pv["urls"]["after"], raw=True)
+            self.assertEqual(st, 200)
+            self.assertTrue(png.startswith(b"\x89PNG"))
+            st, v1, _h = req("GET", f"/api/studio/drafts/{did}/export?format=v1", raw=True)
+            self.assertEqual(st, 200)
+            self.assertEqual(B.parse_bundle(v1)["version"], 1)
+            st, approved = req("POST", f"/api/studio/drafts/{did}/approve",
+                               json.dumps({"pack_name": "http_tuned"}).encode(),
+                               {"Content-Type": "application/json"})
+            self.assertEqual(st, 200, approved)
+            self.assertEqual(approved["pack"]["meta"]["mode_label"], "Look 微调")
+            # 上传解析 + 导入
+            st, ins = req("POST", "/api/studio/looks/inspect?filename=http.bin", bundle,
+                          {"Content-Type": "application/octet-stream"})
+            self.assertEqual(st, 200, ins)
+            self.assertEqual(ins["count"], 1)
+            st, upload = req("POST", "/api/studio/looks/import?filename=http.bin&slot=1", bundle,
+                             {"Content-Type": "application/octet-stream"})
+            self.assertEqual(st, 200, upload)
+            self.assertEqual(upload["draft"]["source"]["format"], "look")
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=5)
+        finally:
+            tmp.cleanup()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Link, useNavigate } from 'react-router-dom'
 import {
   apiFetch,
   studioApproveDraft,
@@ -50,7 +51,7 @@ import {
 } from '../components/Icons.jsx'
 import { cn, fmtSize } from '../utils.js'
 
-const FORMAT_LABELS = { cube: '3D .cube', dcp: 'DCP' }
+const FORMAT_LABELS = { cube: '3D .cube', dcp: 'DCP', look: 'Look 微调' }
 const STATUS_META = {
   preview: { label: '待预览', tone: 'accent' },
   training: { label: '训练中', tone: 'info' },
@@ -235,6 +236,11 @@ function draftSummaryLine(d) {
     base = `${title}${s.size || '?'}³ · ${s.entries || 0} 条`
   } else if (d.format === 'dcp') {
     base = `${s.profile_name || 'DCP'} · ${(s.stages || []).join(' / ') || '便携 look'}`
+  } else if (d.format === 'look') {
+    const origin = s.source_kind === 'library'
+      ? `库内 · ${s.pack_name || '素材库'}`
+      : `上传 .bin${s.slot ? ` · 槽 ${s.slot}` : ''}`
+    base = `已有 Look 微调 · ${s.look_name || d.filename || ''} · ${origin}${s.grid_enabled ? ' · 含 405 网格' : ''}`
   }
   const r = d.result
   if (r) {
@@ -299,6 +305,7 @@ function StudioSteps({ step, maxStep, onJump }) {
 export default function StudioPage() {
   const toast = useToast()
   const confirm = useConfirm()
+  const navigate = useNavigate()
 
   const [cfg, setCfg] = useState(null)
   const [cfgError, setCfgError] = useState('')
@@ -667,6 +674,12 @@ export default function StudioPage() {
     setDraftLoading(true)
     try {
       const res = await studioGetDraft(id)
+      if (res.draft?.source?.format === 'look') {
+        setActiveId(null)
+        setDraft(null)
+        navigate(`/studio/look/${id}`)
+        return
+      }
       setDraft(res.draft)
       draftRef.current = res.draft
       setSaveState('idle')
@@ -682,7 +695,7 @@ export default function StudioPage() {
     } finally {
       setDraftLoading(false)
     }
-  }, [flushSave, refreshDraftList, toast])
+  }, [flushSave, navigate, refreshDraftList, toast])
 
   const backToList = async () => {
     if (pendingRef.current) await flushSave()
@@ -2415,7 +2428,7 @@ export default function StudioPage() {
     <div className="mx-auto max-w-[1400px] p-3 sm:p-6">
       <PageHeader
         title="滤镜工坊"
-        desc="把外部 .cube / .dcp 滤镜加工成 A7C 机内 Look：导入校验 → 预览微调 → 训练拟合 → 对比验收 → 满意入库"
+        desc="把外部 .cube / .dcp 滤镜加工成 A7C 机内 Look（导入校验 → 预览微调 → 训练拟合 → 对比验收 → 入库）；也可从已有 Look 直接微调，不走训练拟合"
       />
 
       {cfgError ? (
@@ -2444,6 +2457,10 @@ export default function StudioPage() {
                 <IconUpload className="h-3.5 w-3.5" />
                 选择 .cube / .dcp 文件
               </button>
+              <Link to="/studio/look" className="btn">
+                <IconSliders className="h-3.5 w-3.5" />
+                从已有 Look 微调
+              </Link>
               <span className="text-[11.5px] text-faint">
                 3D .cube ≤ {fmtSize(cfg?.limits?.cube_bytes ?? 64 * 1024 * 1024)} · DCP ≤{' '}
                 {fmtSize(cfg?.limits?.dcp_bytes ?? 16 * 1024 * 1024)}
@@ -2510,7 +2527,7 @@ export default function StudioPage() {
             </div>
           )}
           <div className="mt-3 border-t border-line pt-3 text-[11.5px] leading-relaxed text-faint">
-            已接入：导入校验、真实目标预览与专业预调、快速拟合、精训（v17：matrix/gamma/coef8 联合 polish + 405 网格 + 重放校验）、对比验收、单 Look 入库与 v1 兼容导出。
+            已接入：导入校验、真实目标预览与专业预调、快速拟合、精训（v17：matrix/gamma/coef8 联合 polish + 405 网格 + 重放校验）、对比验收、单 Look 入库与 v1 兼容导出；以及「从已有 Look 微调」路径（原生参数直改，不走训练拟合）。
           </div>
         </section>
       </div>
@@ -2617,8 +2634,14 @@ export default function StudioPage() {
                   {fmtSize(item.size)} · 更新于 {item.updated_at}
                 </div>
                 <div className="mt-3 flex items-center justify-between gap-2 border-t border-line pt-2.5">
-                  <button type="button" className="btn-primary px-3 py-1.5 text-[12px]" onClick={() => openDraft(item.id)}>
-                    打开草稿
+                  <button
+                    type="button"
+                    className="btn-primary px-3 py-1.5 text-[12px]"
+                    onClick={() => (
+                      item.format === 'look' ? navigate(`/studio/look/${item.id}`) : openDraft(item.id)
+                    )}
+                  >
+                    {item.format === 'look' ? '打开微调' : '打开草稿'}
                   </button>
                   <div className="flex items-center gap-1">
                     <button

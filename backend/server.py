@@ -413,9 +413,33 @@ class Handler(BaseHTTPRequestHandler):
             service = self._studio()
             result = self._studio_call(lambda: service.import_frame(filename, data))
             return self._json(200, {"ok": True, **result})
+        if path == "/api/studio/looks/from-library":
+            body = self._read_body(MAX_JSON_BYTES)
+            try:
+                req = json.loads(body.decode("utf-8") or "{}")
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ApiError(400, "bad_request", f"JSON 解析失败: {exc}") from exc
+            if not isinstance(req, dict):
+                raise ApiError(400, "bad_request", "请求体必须是 JSON 对象")
+            service = self._studio()
+            result = self._studio_call(
+                lambda: service.import_look_from_library(req.get("look_id")))
+            return self._json(200, {"ok": True, **result})
+        if path in ("/api/studio/looks/inspect", "/api/studio/looks/import"):
+            qs = parse_qs(parts.query)
+            filename = qs.get("filename", [""])[0]
+            data = self._read_body(MAX_STUDIO_IMPORT_BYTES)
+            service = self._studio()
+            if path.endswith("/inspect"):
+                result = self._studio_call(
+                    lambda: service.inspect_look_bundle(filename, data))
+            else:
+                result = self._studio_call(
+                    lambda: service.import_look_upload(filename, data, qs.get("slot", [None])[0]))
+            return self._json(200, {"ok": True, **result})
         if path.startswith("/api/studio/drafts/"):
             segs = [s for s in path[len("/api/studio/drafts/"):].split("/") if s]
-            if len(segs) == 2 and segs[1] in ("preview", "train", "approve"):
+            if len(segs) == 2 and segs[1] in ("preview", "train", "approve", "look-preview"):
                 body = self._read_body(MAX_JSON_BYTES)
                 try:
                     req = json.loads(body.decode("utf-8") or "{}")
@@ -426,6 +450,8 @@ class Handler(BaseHTTPRequestHandler):
                     result = self._studio_call(lambda: service.render_preview(segs[0], req))
                 elif segs[1] == "train":
                     result = self._studio_call(lambda: service.start_training(segs[0], req))
+                elif segs[1] == "look-preview":
+                    result = self._studio_call(lambda: service.render_look_preview(segs[0], req))
                 else:
                     result = self._studio_call(lambda: service.approve_draft(segs[0], req))
                 return self._json(200, {"ok": True, **result})

@@ -239,3 +239,40 @@ export function studioApproveDraft(id, body) {
     body: JSON.stringify(body || {}),
   })
 }
+
+/** 已有 Look 微调接口 */
+export function studioLookFromLibrary(lookId) {
+  return apiFetch('/api/studio/looks/from-library', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ look_id: lookId }),
+  })
+}
+
+export async function studioInspectLookBundle(file) {
+  const buf = await file.arrayBuffer()
+  return apiFetch(`/api/studio/looks/inspect?filename=${encodeURIComponent(file.name)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body: buf,
+  })
+}
+
+export async function studioImportLookBundle(file, slot = null) {
+  const buf = await file.arrayBuffer()
+  const query = `filename=${encodeURIComponent(file.name)}${slot ? `&slot=${encodeURIComponent(slot)}` : ''}`
+  return apiFetch(`/api/studio/looks/import?${query}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body: buf,
+  })
+}
+
+export function studioLookPreview(id, body, opts = {}) {
+  return apiFetch(`/api/studio/drafts/${encodeURIComponent(id)}/look-preview`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: opts.signal,
+  })
+}

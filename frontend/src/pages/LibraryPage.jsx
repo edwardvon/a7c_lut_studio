@@ -333,7 +333,9 @@ export default function LibraryPage() {
                           {p.name}
                         </span>
                         <Badge tone={p.source === 'built' ? 'info' : p.source === 'studio' ? 'accent' : 'default'}>
-                          {p.source === 'studio' ? '工坊训练' : p.source === 'built' ? '组包' : '导入'}
+                          {p.source === 'studio'
+                            ? (p.meta?.mode === 'tune' ? 'Look 微调' : '工坊训练')
+                            : p.source === 'built' ? '组包' : '导入'}
                         </Badge>
                       </div>
                       <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-faint">
@@ -383,7 +385,9 @@ export default function LibraryPage() {
                       <h2 className="text-[16px] font-semibold break-all text-ink">{detail.name}</h2>
                       <Badge tone="default">v{detail.version}</Badge>
                       <Badge tone={detail.source === 'built' ? 'info' : detail.source === 'studio' ? 'accent' : 'default'}>
-                        {detail.source === 'studio' ? '工坊训练' : detail.source === 'built' ? '组包生成' : '导入'}
+                        {detail.source === 'studio'
+                          ? (detail.meta?.mode === 'tune' ? 'Look 微调' : '工坊训练')
+                          : detail.source === 'built' ? '组包生成' : '导入'}
                       </Badge>
                       <Badge tone="accent">{detail.look_count} Looks</Badge>
                     </div>
@@ -440,7 +444,7 @@ export default function LibraryPage() {
               {detail.meta?.schema === 'studio-look/1' ? (
                 <div className="mx-4 mt-1 rounded-lg border border-accent/25 bg-accent/5 px-3.5 py-2.5 sm:mx-5">
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[11.5px]">
-                    <Badge tone="accent">工坊训练</Badge>
+                    <Badge tone="accent">{detail.meta.mode === 'tune' ? 'Look 微调' : '工坊训练'}</Badge>
                     <span className="text-dim">{detail.meta.mode_label || detail.meta.mode}</span>
                     {detail.meta.source?.format ? (
                       <span className="text-faint">
@@ -448,10 +452,16 @@ export default function LibraryPage() {
                       </span>
                     ) : null}
                     {detail.meta.trained_at ? <span className="text-faint">训练于 {detail.meta.trained_at}</span> : null}
-                    {detail.meta.replay_passed !== undefined ? (
+                    {detail.meta.mode !== 'tune' && detail.meta.replay_passed !== undefined ? (
                       <Badge tone={detail.meta.replay_passed ? 'good' : 'bad'}>
                         {detail.meta.replay_passed ? '重放一致' : '重放异常'}
                       </Badge>
+                    ) : null}
+                    {detail.meta.mode === 'tune' && detail.meta.look_source?.source_look_id ? (
+                      <span className="text-faint">
+                        源 Look <span className="font-mono text-dim">{detail.meta.look_source.source_look_id}</span>
+                        {detail.meta.look_source.pack_name ? ` · ${detail.meta.look_source.pack_name}` : ''}
+                      </span>
                     ) : null}
                     {detail.meta.metrics?.all?.de00_mean !== undefined ? (
                       <span className="font-mono text-ink">
