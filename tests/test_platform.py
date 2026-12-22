@@ -201,6 +201,35 @@ class StoreTests(unittest.TestCase):
         self.assertIsNotNone(S.validate_pack_name("bad name"))
         self.assertIsNotNone(S.validate_pack_name("x" * 57))
 
+    def test_edit_pack_and_look(self):
+        raw = sample_bundle().read_bytes()
+        first = self.store.import_pack(raw, "default.bin")["pack"]
+        pack_id = first["id"]
+        old_md5 = first["md5"]
+        updated = self.store.update_pack(pack_id, {"name": "我的胶片风格", "filename": "我的胶片风格.bin"})
+        self.assertEqual(updated["name"], "我的胶片风格")
+        self.assertEqual(updated["filename"], "我的胶片风格.bin")
+        with self.assertRaises(S.StoreError):
+            self.store.update_pack(pack_id, {"filename": "bad name.txt"})
+
+        looks = self.store.get_pack(pack_id)["looks"]
+        target = looks[0]
+        edited = self.store.update_look(target["id"], {"name": "中文 Look 01", "look_id": "zh-look-01"})
+        look = edited["look"]
+        self.assertEqual(look["name"], "中文 Look 01")
+        self.assertEqual(look["look_id"], "zh-look-01")
+        self.assertEqual(look["code"], B.make_look_code("zh-look-01"))
+        self.assertEqual(look["recipe"]["name"], "中文 Look 01")
+        self.assertEqual(look["recipe"]["id"], "zh-look-01")
+        raw2, fn = self.store.get_pack_raw(pack_id)
+        self.assertEqual(fn, "我的胶片风格.bin")
+        self.assertNotEqual(edited["pack"]["md5"], old_md5)
+        info = B.parse_bundle(raw2)
+        self.assertEqual(info["entries"][0]["id"], "zh-look-01")
+        self.assertEqual(info["entries"][0]["name"], "中文 Look 01")
+        with self.assertRaises(S.StoreError):
+            self.store.update_look(looks[1]["id"], {"look_id": "zh-look-01"})
+
 
 class RenderTests(unittest.TestCase):
     def setUp(self):
@@ -337,6 +366,33 @@ class HttpTests(unittest.TestCase):
 
         dl = self._get(f"/api/library/packs/{pack_id}/download")
         self.assertEqual(dl, sample_bundle().read_bytes())
+
+        # 跨包搜索
+        found = self._get_json("/api/library/looks?q=fuji")["looks"]
+        self.assertTrue(found)
+        self.assertTrue(all(
+            "fuji" in (x["name"] + x["look_id"] + x["code"] + x["pack_name"]).lower()
+            for x in found))
+        # 编辑包与 Look 信息
+        def patch_json(path, payload):
+            r = urllib.request.Request(
+                self.base + path, data=json.dumps(payload).encode("utf-8"),
+                method="PATCH", headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(r, timeout=15) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        p = patch_json(f"/api/library/packs/{pack_id}", {"name": "测试包", "filename": "测试包.bin"})
+        self.assertEqual(p["pack"]["name"], "测试包")
+        self.assertEqual(p["pack"]["filename"], "测试包.bin")
+        lid = p["pack"]["looks"][0]["id"]
+        e = patch_json(f"/api/library/looks/{lid}", {"name": "测试 Look", "look_id": "test-cn-look"})
+        self.assertEqual(e["look"]["name"], "测试 Look")
+        self.assertEqual(e["look"]["look_id"], "test-cn-look")
+        self.assertEqual(e["look"]["code"], B.make_look_code("test-cn-look"))
+        raw_after = self._get(f"/api/library/packs/{pack_id}/download")
+        info = B.parse_bundle(raw_after)
+        self.assertEqual(info["entries"][0]["id"], "test-cn-look")
+        self.assertEqual(info["entries"][0]["name"], "测试 Look")
 
     def test_multi_look_preview(self):
         req = urllib.request.Request(

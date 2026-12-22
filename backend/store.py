@@ -196,6 +196,155 @@ class Store:
             cur = conn.execute("DELETE FROM packs WHERE id = ?", (pack_id,))
             return cur.rowcount > 0
 
+    def update_pack(self, pack_id: int, patch: dict) -> dict:
+        """编辑素材库中的包显示名与文件名（不修改包内 Look 字节）。"""
+        if not isinstance(patch, dict):
+            raise StoreError("请求体必须是 JSON 对象")
+        fields = {}
+        if "name" in patch:
+            name = str(patch.get("name") or "").strip()
+            err = validate_library_pack_name(name)
+            if err:
+                raise StoreError(err)
+            fields["name"] = name
+        if "filename" in patch:
+            filename = str(patch.get("filename") or "").strip()
+            err = validate_library_filename(filename)
+            if err:
+                raise StoreError(err)
+            fields["filename"] = filename
+        if not fields:
+            raise StoreError("没有可更新的字段")
+        with self._conn() as conn:
+            exists = conn.execute("SELECT id FROM packs WHERE id = ?", (pack_id,)).fetchone()
+            if not exists:
+                raise StoreError("包不存在")
+            sets = ", ".join(f"{k} = ?" for k in fields)
+            conn.execute(f"UPDATE packs SET {sets} WHERE id = ?", [*fields.values(), pack_id])
+        return self.get_pack(pack_id)
+
+    def update_look(self, look_db_id: int, patch: dict) -> dict:
+        """编辑 Look 的名称 / Look ID，并重建所在包的条目字节以保持一致。"""
+        if not isinstance(patch, dict):
+            raise StoreError("请求体必须是 JSON 对象")
+        with self._conn() as conn:
+            row = conn.execute(
+                """SELECT l.id, l.pack_id, l.slot, l.look_id, l.name, l.recipe_json,
+                          p.version AS pack_version, p.meta_json AS pack_meta,
+                          p.name AS pack_name, p.filename AS pack_filename
+                   FROM looks l JOIN packs p ON p.id = l.pack_id WHERE l.id = ?""",
+                (look_db_id,),
+            ).fetchone()
+            if not row:
+                raise StoreError("Look 不存在")
+            pack_id = row["pack_id"]
+            old_id, old_name = row["look_id"], row["name"]
+            new_name = old_name
+            new_id = old_id
+            if "name" in patch:
+                new_name = str(patch.get("name") or "").strip()
+                err = validate_look_name(new_name)
+                if err:
+                    raise StoreError(err)
+            if "look_id" in patch:
+                new_id = str(patch.get("look_id") or "").strip()
+                err = validate_look_id(new_id)
+                if err:
+                    raise StoreError(err)
+            if new_name == old_name and new_id == old_id:
+                return {"look": self._get_look_conn(conn, look_db_id),
+                        "pack": self._get_pack_conn(conn, pack_id)}
+            rows = conn.execute(
+                """SELECT id, slot, recipe_json FROM looks
+                   WHERE pack_id = ? ORDER BY slot""", (pack_id,)).fetchall()
+            recipes = []
+            for r in rows:
+                recipe = json.loads(r["recipe_json"])
+                if r["id"] == look_db_id:
+                    recipe = dict(recipe)
+                    recipe["id"] = new_id
+                    recipe["name"] = new_name
+                recipes.append(recipe)
+            try:
+                raw = B.build_bundle(recipes, version=int(row["pack_version"]))
+                info = B.parse_bundle(raw)
+            except (B.BundleError, ValueError) as exc:
+                raise StoreError(str(exc)) from exc
+            dup = conn.execute(
+                "SELECT id FROM packs WHERE md5 = ? AND id <> ?",
+                (info["md5"], pack_id)).fetchone()
+            if dup:
+                raise StoreError("修改后包内容与素材库已有包重复")
+            meta = None
+            if row["pack_meta"]:
+                try:
+                    meta = json.loads(row["pack_meta"])
+                except json.JSONDecodeError:
+                    meta = None
+            if isinstance(meta, dict):
+                if meta.get("look_id") == old_id:
+                    meta["look_id"] = new_id
+                if meta.get("display_name") == old_name:
+                    meta["display_name"] = new_name
+                meta_json = json.dumps(meta, ensure_ascii=False)
+            else:
+                meta_json = row["pack_meta"]
+            conn.execute(
+                """UPDATE packs SET raw = ?, entry_size = ?, look_count = ?, size = ?,
+                       md5 = ?, digest = ?, version = ?, meta_json = ? WHERE id = ?""",
+                (sqlite3.Binary(raw), info["entry_size"], info["count"], info["size"],
+                 info["md5"], info["digest"], info["version"], meta_json, pack_id))
+            entry_by_slot = {e["slot"]: e for e in info["entries"]}
+            for r in rows:
+                ent = entry_by_slot[r["slot"]]
+                conn.execute(
+                    """UPDATE looks SET look_id = ?, name = ?, code = ?, look_crc = ?,
+                           revision = ?, flags = ?, grid_enabled = ?, is_v2 = ?,
+                           contrast = ?, highlights = ?, shadows = ?, saturation = ?,
+                           fade = ?, strength10 = ?, matrix_json = ?, gamma96_json = ?,
+                           grid_json = ?, coef24_json = ?, coef8_json = ?,
+                           model_coef8_json = ?, entry_crc = ?, entry = ?, recipe_json = ?
+                       WHERE id = ?""",
+                    (ent["id"], ent["name"], ent["code"], ent["look_crc"],
+                     ent["revision"], ent["flags"], int(ent["grid_enabled"]),
+                     int(ent["is_v2"]), ent["contrast"], ent["highlights"],
+                     ent["shadows"], ent["saturation"], ent["fade"], ent["strength10"],
+                     json.dumps(ent["matrix"]), json.dumps(ent["gamma96"]),
+                     json.dumps(ent["grid_1620"]),
+                     json.dumps(ent["coef24"]) if ent["coef24"] is not None else None,
+                     json.dumps(ent["coef8"]) if ent["coef8"] is not None else None,
+                     json.dumps(ent["model_coef8"]), ent["entry_crc"],
+                     sqlite3.Binary(ent["entry"]),
+                     json.dumps(ent["recipe"], ensure_ascii=False), r["id"]))
+            return {"look": self._get_look_conn(conn, look_db_id),
+                    "pack": self._get_pack_conn(conn, pack_id)}
+
+    def _get_pack_conn(self, conn: sqlite3.Connection, pack_id: int) -> dict:
+        pack = self._pack_summary(conn, pack_id)
+        rows = conn.execute(
+            """SELECT id, pack_id, slot, look_id, name, code, look_crc, revision,
+                      grid_enabled, is_v2, contrast, highlights, shadows, saturation,
+                      fade, strength10
+               FROM looks WHERE pack_id = ? ORDER BY slot""", (pack_id,)).fetchall()
+        pack["looks"] = [dict(r) for r in rows]
+        return pack
+
+    @staticmethod
+    def _get_look_conn(conn: sqlite3.Connection, look_id: int) -> dict:
+        row = conn.execute(
+            """SELECT l.*, p.name AS pack_name, p.version AS pack_version
+               FROM looks l JOIN packs p ON p.id = l.pack_id WHERE l.id = ?""",
+            (look_id,)).fetchone()
+        if not row:
+            raise StoreError("look 不存在")
+        out = dict(row)
+        for key in ("matrix_json", "gamma96_json", "grid_json", "coef24_json",
+                    "coef8_json", "model_coef8_json", "recipe_json"):
+            if out.get(key) is not None:
+                out[key[:-5]] = json.loads(out[key])
+        out["entry"] = bytes(out["entry"])
+        return out
+
     def get_pack_raw(self, pack_id: int) -> tuple[bytes, str]:
         with self._conn() as conn:
             row = conn.execute(
@@ -252,6 +401,57 @@ class Store:
         result = self.import_pack(data, name + ".bin", source="built")
         result["bundle"] = info
         return result
+
+
+def validate_library_pack_name(name: str) -> str | None:
+    """素材库显示名允许中文与空格，仅限制长度与控制字符。"""
+    if not name:
+        return "包名不能为空"
+    if len(name) > 56:
+        return "包名长度需为 1..56 字符"
+    if any(ord(c) < 32 or ord(c) == 127 for c in name):
+        return "包名不能包含控制字符"
+    if "/" in name or "\\" in name:
+        return "包名不能包含斜杠"
+    return None
+
+
+def validate_library_filename(filename: str) -> str | None:
+    if not filename:
+        return "文件名不能为空"
+    if len(filename) > 120:
+        return "文件名过长（最多 120 字符）"
+    if not filename.lower().endswith(".bin"):
+        return "文件名必须以 .bin 结尾"
+    if filename.startswith("."):
+        return "文件名不能以点开头"
+    if any(ord(c) < 32 or ord(c) == 127 for c in filename):
+        return "文件名不能包含控制字符"
+    if any(c in '/\\:*?"<>|' for c in filename):
+        return '文件名不能包含 / \\ : * ? " < > |'
+    if not filename[:-4].strip():
+        return "文件名主体不能为空"
+    return None
+
+
+def validate_look_name(name: str) -> str | None:
+    if not name:
+        return "Look 名称不能为空"
+    if len(name.encode("utf-8")) > 63:
+        return "Look 名称最多 63 字节（约 21 个中文字符）"
+    if any(ord(c) < 32 or ord(c) == 127 for c in name):
+        return "Look 名称不能包含控制字符"
+    return None
+
+
+def validate_look_id(look_id: str) -> str | None:
+    if not look_id:
+        return "Look ID 不能为空"
+    if len(look_id.encode("utf-8")) > 31:
+        return "Look ID 最多 31 字节"
+    if any(ord(c) < 32 or ord(c) == 127 for c in look_id):
+        return "Look ID 不能包含控制字符"
+    return None
 
 
 def validate_pack_name(name: str) -> str | None:

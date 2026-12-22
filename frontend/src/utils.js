@@ -37,6 +37,29 @@ export function packNameError(name) {
   return null
 }
 
+export function hasNonAsciiPackName(name) {
+  return /[^\x00-\x7F]/.test(String(name || ''))
+}
+
+export function suggestAsciiPackName(name) {
+  let s = String(name || '')
+    .normalize('NFKD')
+    .replace(/[^\x00-\x7F]/g, '')
+    .replace(/[^A-Za-z0-9._-]+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^[._-]+|[._-]+$/g, '')
+  if (!s) s = 'lut_pack'
+  if (s.length > 56) s = s.slice(0, 56).replace(/[._-]+$/g, '')
+  if (!s) s = 'lut_pack'
+  let candidate = s
+  let n = 1
+  while (packNameError(candidate)) {
+    candidate = `${s.slice(0, 50)}_${n}`
+    n += 1
+  }
+  return candidate
+}
+
 export function cn(...parts) {
   return parts.filter(Boolean).join(' ')
 }

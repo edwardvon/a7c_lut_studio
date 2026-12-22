@@ -95,6 +95,13 @@ export const IconMinus = (p) => (
   </Svg>
 )
 
+export const IconEdit = (p) => (
+  <Svg {...p}>
+    <path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17v3Z" />
+    <path d="m13.5 6.5 3 3" />
+  </Svg>
+)
+
 export const IconSearch = (p) => (
   <Svg {...p}>
     <circle cx="11" cy="11" r="6.5" />

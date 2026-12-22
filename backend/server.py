@@ -493,6 +493,39 @@ class Handler(BaseHTTPRequestHandler):
     def _route_patch(self):
         parts = urlsplit(self.path)
         path = parts.path
+        if path.startswith("/api/library/packs/") or path.startswith("/api/library/looks/"):
+            body = self._read_body(MAX_JSON_BYTES)
+            try:
+                patch = json.loads(body.decode("utf-8") or "{}")
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ApiError(400, "bad_request", f"JSON 解析失败: {exc}") from exc
+            if not isinstance(patch, dict):
+                raise ApiError(400, "bad_request", "请求体必须是 JSON 对象")
+            try:
+                if path.startswith("/api/library/packs/"):
+                    seg = path[len("/api/library/packs/"):].strip("/")
+                    if not seg.isdigit():
+                        raise ApiError(404, "not_found", "接口不存在")
+                    pack = self.server.store.update_pack(int(seg), patch)
+                    return self._json(200, {"ok": True, "pack": pack})
+                seg = path[len("/api/library/looks/"):].strip("/")
+                if not seg.isdigit():
+                    raise ApiError(404, "not_found", "接口不存在")
+                updated = self.server.store.update_look(int(seg), patch)
+                look = updated["look"]
+                keys = ("id", "pack_id", "pack_name", "pack_version", "slot", "look_id",
+                        "name", "code", "look_crc", "revision", "grid_enabled", "is_v2",
+                        "contrast", "highlights", "shadows", "saturation", "fade",
+                        "strength10")
+                return self._json(200, {
+                    "ok": True,
+                    "look": {k: look.get(k) for k in keys},
+                    "pack": updated["pack"],
+                })
+            except S.StoreError as exc:
+                msg = str(exc)
+                status = 404 if "不存在" in msg else 400
+                raise ApiError(status, "not_found" if status == 404 else "bad_request", msg) from exc
         if path.startswith("/api/studio/drafts/"):
             segs = [s for s in path[len("/api/studio/drafts/"):].split("/") if s]
             if len(segs) == 1:

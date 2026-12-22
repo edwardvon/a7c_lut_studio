@@ -3,8 +3,16 @@ import { apiFetch, camApi, camErrText, pushPackToCamera } from '../api.js'
 import { useCamera } from '../context/CameraContext.jsx'
 import { useConfirm } from '../context/ConfirmContext.jsx'
 import { useToast } from '../context/ToastContext.jsx'
-import { fmtAdjustValue, fmtSize, packNameError, cn } from '../utils.js'
+import {
+  fmtAdjustValue,
+  fmtSize,
+  packNameError,
+  cn,
+  hasNonAsciiPackName,
+  suggestAsciiPackName,
+} from '../utils.js'
 import CameraConnectForm from '../components/CameraConnectForm.jsx'
+import PackPushRenameModal from '../components/PackPushRenameModal.jsx'
 import {
   Badge,
   DropSurface,
@@ -40,6 +48,7 @@ export default function CameraPage() {
   const [libLoading, setLibLoading] = useState(false)
   const [libError, setLibError] = useState('')
   const [libQuery, setLibQuery] = useState('')
+  const [renamePush, setRenamePush] = useState(null)
   const fileRef = useRef(null)
 
   const doRefresh = async () => {
@@ -92,7 +101,7 @@ export default function CameraPage() {
     }
   }
 
-  const uploadPayload = async ({ name, blob, size }) => {
+  const uploadPayload = async ({ name, blob, size, renamedFrom = '', skipRenamePrompt = false }) => {
     if (!/\.bin$/i.test(name)) {
       toast.error('只接受 .bin 文件')
       return
@@ -100,6 +109,14 @@ export default function CameraPage() {
     const stem = name.slice(0, -4)
     const nameErr = packNameError(stem)
     if (nameErr) {
+      if (!skipRenamePrompt && hasNonAsciiPackName(stem)) {
+        setRenamePush({
+          original: stem,
+          suggested: suggestAsciiPackName(stem),
+          payload: { name, blob, size },
+        })
+        return
+      }
       toast.error(`包名不合法：${nameErr}`)
       return
     }
@@ -107,7 +124,13 @@ export default function CameraPage() {
       toast.error('文件超过 64 KB 上限')
       return
     }
-    setUpload({ fileName: name, size, progress: 0, message: '准备上传…', tone: 'info' })
+    setUpload({
+      fileName: renamedFrom ? `${renamedFrom} → ${stem}.bin` : name,
+      size,
+      progress: 0,
+      message: '准备上传…',
+      tone: 'info',
+    })
     const onProgress = (frac) => {
       const pct = Math.round(frac * 100)
       setUpload((s) => (s ? { ...s, progress: pct, message: `上传中 ${pct}%` } : s))
@@ -145,14 +168,15 @@ export default function CameraPage() {
       }
       const pack = data.pack || {}
       const label = pack.name || stem
+      const renameNote = renamedFrom ? '；仅改推送名，素材库原名称未变' : ''
       setUpload((s) => ({
         ...s,
-        fileName: name,
+        fileName: renamedFrom ? `${renamedFrom} → ${name}` : name,
         progress: 100,
         tone: 'good',
-        message: `${data.overwritten ? '已覆盖' : '上传成功'} ${label}（v${pack.version ?? '?'}，${pack.count ?? '?'} looks）`,
+        message: `${data.overwritten ? '已覆盖' : '上传成功'} ${label}（v${pack.version ?? '?'}，${pack.count ?? '?'} looks${renameNote}）`,
       }))
-      toast.success(`已上传 ${label} 到相机`)
+      toast.success(`已上传 ${label} 到相机${renameNote}`)
       await cam.refresh()
     } catch (e) {
       const msg = camErrText(e)
@@ -184,11 +208,6 @@ export default function CameraPage() {
   const uploadFromLibrary = async (pack) => {
     setLibPickerOpen(false)
     const fname = pack.filename && /\.bin$/i.test(pack.filename) ? pack.filename : `${pack.name}.bin`
-    const nameErr = packNameError(fname.slice(0, -4))
-    if (nameErr) {
-      toast.error(`包名不合法：${nameErr}`)
-      return
-    }
     if (pack.size > 65536) {
       toast.error('包超过 64 KB 上限')
       return
@@ -506,6 +525,27 @@ export default function CameraPage() {
           </>
         )}
       </div>
+
+      <PackPushRenameModal
+        open={Boolean(renamePush)}
+        originalName={renamePush?.original || ''}
+        initialName={renamePush?.suggested || ''}
+        onCancel={() => {
+          setRenamePush(null)
+          setUpload((s) => (s ? { ...s, progress: 0, message: '已取消上传（素材库名称未修改）', tone: 'muted' } : s))
+        }}
+        onConfirm={(pushName) => {
+          const pending = renamePush
+          setRenamePush(null)
+          if (!pending) return
+          uploadPayload({
+            ...pending.payload,
+            name: `${pushName}.bin`,
+            renamedFrom: pending.original,
+            skipRenamePrompt: true,
+          })
+        }}
+      />
 
       {/* 从素材库选择包 */}
       <Modal

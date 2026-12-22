@@ -9,6 +9,7 @@ import {
   Badge,
   DropSurface,
   EmptyState,
+  Modal,
   Notice,
   PageHeader,
   ProgressBar,
@@ -18,6 +19,7 @@ import {
 import {
   IconCheck,
   IconDownload,
+  IconEdit,
   IconEye,
   IconLayers,
   IconLibrary,
@@ -43,6 +45,13 @@ export default function LibraryPage() {
   const [lookQuery, setLookQuery] = useState('')
   const [importing, setImporting] = useState(null)
   const [deleting, setDeleting] = useState(false)
+  const [globalQuery, setGlobalQuery] = useState('')
+  const [globalResults, setGlobalResults] = useState([])
+  const [globalLoading, setGlobalLoading] = useState(false)
+  const [globalError, setGlobalError] = useState('')
+  const [editPack, setEditPack] = useState(null)
+  const [editLook, setEditLook] = useState(null)
+  const [savingEdit, setSavingEdit] = useState(false)
 
   const inputRef = useRef(null)
   const selectedRef = useRef(selectedId)
@@ -74,6 +83,36 @@ export default function LibraryPage() {
     loadPacks()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  useEffect(() => {
+    const q = globalQuery.trim()
+    if (!q) {
+      setGlobalResults([])
+      setGlobalError('')
+      setGlobalLoading(false)
+      return undefined
+    }
+    let alive = true
+    setGlobalLoading(true)
+    const timer = setTimeout(async () => {
+      try {
+        const d = await apiFetch(`/api/library/looks?q=${encodeURIComponent(q)}`)
+        if (!alive) return
+        setGlobalResults(d.looks || [])
+        setGlobalError('')
+      } catch (e) {
+        if (!alive) return
+        setGlobalResults([])
+        setGlobalError(e.message || '搜索失败')
+      } finally {
+        if (alive) setGlobalLoading(false)
+      }
+    }, 200)
+    return () => {
+      alive = false
+      clearTimeout(timer)
+    }
+  }, [globalQuery])
 
   useEffect(() => {
     if (!selectedId) {
@@ -225,6 +264,58 @@ export default function LibraryPage() {
     }
   }
 
+  const addGlobalLook = (look) => {
+    const res = cart.add({ ...look, pack_name: look.pack_name, pack_version: look.pack_version })
+    if (res === 'added') toast.success(`已加入组包：${look.name}`)
+    else if (res === 'exists') toast.info('该 Look 已在组包清单中')
+    else toast.warn('组包清单已满（18 个）')
+  }
+
+  const openPack = (packId) => {
+    setGlobalQuery('')
+    setSelectedId(packId)
+  }
+
+  const savePackEdit = async () => {
+    if (!editPack || savingEdit) return
+    setSavingEdit(true)
+    try {
+      const d = await apiFetch(`/api/library/packs/${editPack.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: editPack.name, filename: editPack.filename }),
+      })
+      setDetail(d.pack)
+      setEditPack(null)
+      await loadPacks()
+      toast.success('已更新包信息')
+    } catch (e) {
+      toast.error(e.message || '保存包信息失败')
+    } finally {
+      setSavingEdit(false)
+    }
+  }
+
+  const saveLookEdit = async () => {
+    if (!editLook || savingEdit) return
+    setSavingEdit(true)
+    try {
+      const d = await apiFetch(`/api/library/looks/${editLook.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: editLook.name, look_id: editLook.look_id }),
+      })
+      setEditLook(null)
+      await loadPacks()
+      if (d.pack && d.pack.id === selectedRef.current) setDetail(d.pack)
+      toast.success(`已更新 Look：${d.look?.name || editLook.name}`)
+    } catch (e) {
+      toast.error(e.message || '保存 Look 信息失败')
+    } finally {
+      setSavingEdit(false)
+    }
+  }
+
   return (
     <div className="mx-auto max-w-[1600px] p-3 sm:p-6">
       <PageHeader
@@ -248,6 +339,22 @@ export default function LibraryPage() {
         />
       </PageHeader>
 
+      <div className="panel mb-4 flex flex-wrap items-center gap-2 p-3">
+        <SearchInput
+          value={globalQuery}
+          onChange={setGlobalQuery}
+          placeholder="跨包搜索 Look：名称 / Look ID / 短码 / 包名"
+          className="min-w-[220px] flex-1"
+        />
+        {globalQuery.trim() ? (
+          <button type="button" className="btn-ghost shrink-0 px-2 py-1 text-[11.5px]" onClick={() => setGlobalQuery('')}>
+            清除搜索
+          </button>
+        ) : (
+          <span className="text-[11px] text-faint">搜索整个素材库内所有包的 Look</span>
+        )}
+      </div>
+
       {packsError ? (
         <Notice
           tone="bad"
@@ -262,7 +369,98 @@ export default function LibraryPage() {
         </Notice>
       ) : null}
 
-      <div className="flex flex-col gap-4 xl:flex-row xl:items-start">
+      {globalQuery.trim() ? (
+        <section className="panel overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3 sm:px-5">
+            <div className="flex items-center gap-2">
+              <span className="text-[13.5px] font-semibold text-ink">跨包 Look 搜索结果</span>
+              <Badge tone="default">{globalResults.length}</Badge>
+            </div>
+            <span className="text-[11.5px] text-faint">关键词：{globalQuery.trim()}</span>
+          </div>
+          {globalError ? (
+            <div className="p-4">
+              <Notice tone="bad">搜索失败：{globalError}</Notice>
+            </div>
+          ) : globalLoading ? (
+            <div className="flex items-center justify-center gap-2 px-4 py-12 text-[12.5px] text-dim">
+              <Spinner className="h-4 w-4 text-accent" />
+              正在搜索全部 Look…
+            </div>
+          ) : globalResults.length === 0 ? (
+            <EmptyState
+              icon={IconLibrary}
+              title="没有匹配的 Look"
+              desc="可尝试 Look 名称、Look ID、短码或包名"
+              className="py-14"
+            />
+          ) : (
+            <div className="divide-y divide-line/60">
+              {globalResults.map((l) => {
+                const inCart = cart.has(l.id)
+                return (
+                  <div key={l.id} className="flex flex-wrap items-center gap-3 px-4 py-3 sm:px-5">
+                    <span className="shrink-0 rounded-md border border-accent/30 bg-accent/10 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-accent">
+                      {l.code}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="truncate text-[13px] font-medium text-ink" title={l.name}>
+                          {l.name}
+                        </span>
+                        <span className="truncate font-mono text-[10.5px] text-faint" title={l.look_id}>
+                          {l.look_id}
+                        </span>
+                        {l.is_v2 ? <Badge tone="info">v2</Badge> : <Badge tone="warn">v1 旧版</Badge>}
+                        {l.grid_enabled ? <Badge tone="good">网格</Badge> : null}
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-faint">
+                        <button
+                          type="button"
+                          className="text-accent hover:underline"
+                          onClick={() => openPack(l.pack_id)}
+                          title="打开所在包"
+                        >
+                          {l.pack_name}
+                        </button>
+                        <span>v{l.pack_version}</span>
+                        <span>槽 {l.slot}</span>
+                        <span className="text-dim">{fmtAdjustSummary(l)}</span>
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button type="button" className="btn px-2 py-1 text-[12px]" onClick={() => previewLook(l)}>
+                        <IconEye className="h-3.5 w-3.5" />
+                        预览
+                      </button>
+                      <button
+                        type="button"
+                        className={cn('px-2 py-1 text-[12px]', inCart ? 'btn' : 'btn-primary')}
+                        onClick={() => addGlobalLook(l)}
+                        disabled={inCart}
+                      >
+                        {inCart ? (
+                          <>
+                            <IconCheck className="h-3.5 w-3.5 text-good" />
+                            已加入
+                          </>
+                        ) : (
+                          <>
+                            <IconPlus className="h-3.5 w-3.5" />
+                            加入组包
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </section>
+      ) : null}
+
+      <div className={cn('flex flex-col gap-4 xl:flex-row xl:items-start', globalQuery.trim() && 'hidden')}>
         {/* 左：包列表 */}
         <section className="panel flex w-full shrink-0 flex-col overflow-hidden xl:w-[330px]">
           <div className="space-y-2.5 border-b border-line p-3">
@@ -411,6 +609,14 @@ export default function LibraryPage() {
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
                     {loadingDetail ? <Spinner className="mr-1 h-4 w-4 text-accent" /> : null}
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => setEditPack({ id: detail.id, name: detail.name, filename: detail.filename })}
+                    >
+                      <IconEdit className="h-3.5 w-3.5" />
+                      编辑信息
+                    </button>
                     <a className="btn" href={`/api/library/packs/${detail.id}/download`} download title="ZVLOOK01 v2 包（当前相机生态）">
                       <IconDownload className="h-3.5 w-3.5" />
                       下载 .bin（v2）
@@ -538,6 +744,17 @@ export default function LibraryPage() {
                                 <button
                                   type="button"
                                   className="btn px-2 py-1 text-[12px]"
+                                  onClick={() => setEditLook({
+                                    id: l.id, name: l.name, look_id: l.look_id, code: l.code, slot: l.slot,
+                                  })}
+                                  title="编辑 Look 名称 / ID"
+                                >
+                                  <IconEdit className="h-3.5 w-3.5" />
+                                  编辑
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn px-2 py-1 text-[12px]"
                                   onClick={() => previewLook(l)}
                                   title="在预览工作台对比这个 Look"
                                 >
@@ -597,6 +814,17 @@ export default function LibraryPage() {
                         <div className="mt-2.5 flex items-center gap-1.5">
                           <button
                             type="button"
+                            className="btn px-2 py-1.5 text-[12px]"
+                            onClick={() => setEditLook({
+                              id: l.id, name: l.name, look_id: l.look_id, code: l.code, slot: l.slot,
+                            })}
+                            title="编辑 Look 信息"
+                          >
+                            <IconEdit className="h-3.5 w-3.5" />
+                            编辑
+                          </button>
+                          <button
+                            type="button"
                             className="btn flex-1 px-2 py-1.5 text-[12px]"
                             onClick={() => previewLook(l)}
                           >
@@ -632,6 +860,122 @@ export default function LibraryPage() {
           ) : null}
         </section>
       </div>
+
+      <Modal
+        open={Boolean(editPack)}
+        onClose={() => !savingEdit && setEditPack(null)}
+        busy={savingEdit}
+        title="编辑包信息"
+        subtitle="修改素材库中的显示名与文件名，不改变包内 Look 内容"
+        size="md"
+        footer={
+          <>
+            <button type="button" className="btn" onClick={() => setEditPack(null)} disabled={savingEdit}>
+              取消
+            </button>
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={savePackEdit}
+              disabled={savingEdit || !editPack?.name?.trim() || !editPack?.filename?.trim()}
+            >
+              {savingEdit ? <Spinner className="h-3.5 w-3.5" /> : null}
+              保存
+            </button>
+          </>
+        }
+      >
+        {editPack ? (
+          <div className="space-y-3">
+            <div>
+              <label className="mb-1 block text-[11.5px] text-faint" htmlFor="edit-pack-name">
+                素材库显示名
+              </label>
+              <input
+                id="edit-pack-name"
+                className="field w-full"
+                value={editPack.name}
+                onChange={(e) => setEditPack((s) => ({ ...s, name: e.target.value }))}
+                placeholder="例如 我的胶片风格"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11.5px] text-faint" htmlFor="edit-pack-filename">
+                文件名（必须以 .bin 结尾）
+              </label>
+              <input
+                id="edit-pack-filename"
+                className="field w-full font-mono"
+                value={editPack.filename}
+                onChange={(e) => setEditPack((s) => ({ ...s, filename: e.target.value }))}
+              />
+              <div className="mt-1.5 text-[11px] leading-relaxed text-faint">
+                支持中文；推送到相机时若包含中文，会提示为本次推送另取英文名，不会修改这里的名称。
+              </div>
+            </div>
+          </div>
+        ) : null}
+      </Modal>
+
+      <Modal
+        open={Boolean(editLook)}
+        onClose={() => !savingEdit && setEditLook(null)}
+        busy={savingEdit}
+        title="编辑 Look 信息"
+        subtitle="修改后会自动重建所在包，使下载与推送内容同步更新"
+        size="md"
+        footer={
+          <>
+            <button type="button" className="btn" onClick={() => setEditLook(null)} disabled={savingEdit}>
+              取消
+            </button>
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={saveLookEdit}
+              disabled={savingEdit || !editLook?.name?.trim() || !editLook?.look_id?.trim()}
+            >
+              {savingEdit ? <Spinner className="h-3.5 w-3.5" /> : null}
+              保存
+            </button>
+          </>
+        }
+      >
+        {editLook ? (
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-faint">
+              <span>槽位 #{editLook.slot}</span>
+              <span>当前短码</span>
+              <span className="rounded-md border border-accent/30 bg-accent/10 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-accent">
+                {editLook.code}
+              </span>
+              <span>（保存后按 Look ID 自动重算）</span>
+            </div>
+            <div>
+              <label className="mb-1 block text-[11.5px] text-faint" htmlFor="edit-look-name">
+                显示名称（最多 63 UTF-8 字节，支持中文）
+              </label>
+              <input
+                id="edit-look-name"
+                className="field w-full"
+                value={editLook.name}
+                onChange={(e) => setEditLook((s) => ({ ...s, name: e.target.value }))}
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11.5px] text-faint" htmlFor="edit-look-id">
+                Look ID（最多 31 UTF-8 字节，包内不可重复）
+              </label>
+              <input
+                id="edit-look-id"
+                className="field w-full font-mono"
+                value={editLook.look_id}
+                onChange={(e) => setEditLook((s) => ({ ...s, look_id: e.target.value }))}
+              />
+            </div>
+          </div>
+        ) : null}
+      </Modal>
     </div>
   )
 }
