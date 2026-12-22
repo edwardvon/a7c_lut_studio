@@ -489,6 +489,18 @@ class StudioService:
             raise StudioError(422, "bad_image", str(exc)) from exc
         return result
 
+    def parse_external_style(self, draft_id: str, body: dict) -> dict:
+        draft = self.get_draft(draft_id)
+        if (draft.get("source") or {}).get("format") != "look":
+            raise StudioError(400, "bad_request", "只有 Look 微调草稿支持外部风格参数解析")
+        if not isinstance(body, dict):
+            raise StudioError(400, "bad_request", "请求体必须是 JSON 对象")
+        from . import style_match as SM
+        try:
+            return SM.parse_external_text(body.get("text") or "")
+        except ValueError as exc:
+            raise StudioError(400, "bad_style_text", str(exc)) from exc
+
     def render_look_preview(self, draft_id: str, body: dict) -> dict:
         draft = self.get_draft(draft_id)
         if not isinstance(body, dict):

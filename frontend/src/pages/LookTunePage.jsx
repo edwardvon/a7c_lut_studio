@@ -13,6 +13,7 @@ import {
   studioLookFromLibrary,
   studioLookPreview,
   studioPatchDraft,
+  studioStyleParse,
   studioStyleSimulate,
 } from '../api.js'
 import { useConfirm } from '../context/ConfirmContext.jsx'
@@ -47,6 +48,28 @@ import {
   IconWand,
 } from '../components/Icons.jsx'
 import { ADJUST_DEFS, cn, fmtAdjustValue, fmtSize } from '../utils.js'
+
+const EXTERNAL_STYLE_PROMPT = `你是专业影像调色师。我会给你两张图片：
+1) 基础图：用 Sony A7C「Adobe Standard」基础 Look 渲染的样张；
+2) 参考风格图：我想接近的目标风格照片。
+
+请根据参考风格图，为「基础图」给出一组全局调色参数，让基础图经过这些参数后，整体影调、白平衡/色偏、饱和度、阴影与高光染色、色彩分离接近参考图的风格。
+注意：
+- 只迁移整体风格，不要复制参考图的场景内容、构图或物体颜色；
+- 以自然肤色、中性灰和不过曝/不死黑为约束，避免极端色偏；
+- 只使用下面列出的参数，数值可适度保守；
+- 返回结果必须是一个 JSON 对象，不要 Markdown 代码围栏，不要解释文字。
+
+可用参数与范围（全部可选，只返回需要调整的键）：
+- 影调：exposure -1.5~1.5（显示域 EV）；contrast/highlights/shadows/whites/blacks -100~100；fade 0~100
+- 色彩：temperature/tint/vibrance/saturation -100~100；hue -60~60（整体色相旋转；temperature 正值偏暖，tint 正值偏洋红）
+- 颜色混合 HSL（8 色：red/orange/yellow/green/aqua/blue/purple/magenta，每色 _h -60~60、_s -100~100、_l -100~100）
+- 分离色调：split_shadow_hue 0~360、split_shadow_sat 0~100、split_highlight_hue 0~360、split_highlight_sat 0~100、split_balance -100~100
+- 强度：strength 0~100
+- 可选曲线（0~1，x 递增，2~8 个点）：curves: {"rgb":[[0,0],[1,1]],"r":[],"g":[],"b":[]}
+
+请只输出类似下面的 JSON：
+{"exposure":0.2,"contrast":15,"highlights":-10,"shadows":12,"whites":5,"blacks":-5,"fade":0,"temperature":12,"tint":-4,"vibrance":10,"saturation":-8,"hue":0,"orange_h":-8,"orange_s":12,"orange_l":4,"blue_h":6,"blue_s":-10,"blue_l":-3,"split_shadow_hue":215,"split_shadow_sat":12,"split_highlight_hue":42,"split_highlight_sat":10,"split_balance":4,"strength":100}`
 
 const FORMAT_LABEL = '已有 Look 微调'
 const STATUS_META = {
@@ -773,6 +796,10 @@ function LookTuneWorkspace({ draftId, onOpenNav }) {
   const [refFile, setRefFile] = useState(null)
   const [refUrl, setRefUrl] = useState('')
   const [refBusy, setRefBusy] = useState(false)
+  const [styleMode, setStyleMode] = useState('external')
+  const [pastedText, setPastedText] = useState('')
+  const [styleParsing, setStyleParsing] = useState(false)
+  const [showPrompt, setShowPrompt] = useState(false)
   const scopePanelRef = useRef(null)
   const previewStageRef = useRef(null)
   const refInputRef = useRef(null)
@@ -1087,6 +1114,34 @@ function LookTuneWorkspace({ draftId, onOpenNav }) {
       toast.error(e.message || '参考图风格分析失败')
     } finally {
       setRefBusy(false)
+    }
+  }
+
+  const copyStylePrompt = async () => {
+    try {
+      await navigator.clipboard.writeText(EXTERNAL_STYLE_PROMPT)
+      toast.success('提示词已复制，可发给你的 AI')
+    } catch {
+      setShowPrompt(true)
+      toast.error('自动复制失败，请展开提示词手动复制')
+    }
+  }
+
+  const runParsePasted = async () => {
+    if (!pastedText.trim() || styleParsing || locked) return
+    setStyleParsing(true)
+    try {
+      const res = await studioStyleParse(draftId, pastedText)
+      const cur = controlsRef.current
+      if (!cur || !res?.adj) return
+      applyControls({ ...cur, adj: res.adj })
+      const n = res.applied_count || 0
+      const ig = res.ignored?.length || 0
+      toast.success(`已应用返回参数（${n} 项${ig ? `，忽略 ${ig} 项未知字段` : ''}）`)
+    } catch (e) {
+      toast.error(e.message || '解析返回结果失败')
+    } finally {
+      setStyleParsing(false)
     }
   }
 
@@ -1512,25 +1567,43 @@ function LookTuneWorkspace({ draftId, onOpenNav }) {
                 ))}
               </div>
             ) : null}
-            <section className="panel space-y-2 p-3.5">
+            <section className="panel space-y-2.5 p-3.5">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5">
                   <IconWand className="h-3.5 w-3.5 text-accent" />
-                  <span className="text-[13px] font-semibold text-ink">参考图风格模拟</span>
+                  <span className="text-[13px] font-semibold text-ink">参考图风格初调</span>
                 </div>
-                <Badge tone="info">AI 初调</Badge>
+                <Badge tone="info">{styleMode === 'external' ? '外部 AI 提示词' : '本地算法'}</Badge>
+              </div>
+              <div className="grid grid-cols-2 gap-1 rounded-md border border-line bg-bg/50 p-0.5">
+                <button
+                  type="button"
+                  className={`rounded px-2 py-1 text-[11px] transition-colors ${styleMode === 'external' ? 'bg-accent/15 text-accent' : 'text-dim hover:text-ink'}`}
+                  onClick={() => setStyleMode('external')}
+                >
+                  外部 AI 提示词
+                </button>
+                <button
+                  type="button"
+                  className={`rounded px-2 py-1 text-[11px] transition-colors ${styleMode === 'local' ? 'bg-accent/15 text-accent' : 'text-dim hover:text-ink'}`}
+                  onClick={() => setStyleMode('local')}
+                >
+                  本地自动初调
+                </button>
               </div>
               <p className="text-[10.5px] leading-relaxed text-faint">
-                上传一张参考风格图，从源 Base Look 的渲染样本中匹配影调、色偏、饱和度与阴影/高光色调，生成初始调色参数；结果可继续手动微调并实时预览。
+                {styleMode === 'external'
+                  ? '下载基础图，连同参考图与你自己的 AI 对话（使用下方提示词），把返回的 JSON 粘贴回来解析应用。不接入、不保存任何 API Key。'
+                  : '上传参考图，从源 Base Look 的渲染样本中匹配影调、色偏、饱和度与阴影/高光色调，直接生成本地初始调色参数。'}
               </p>
+              <input
+                ref={refInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/bmp"
+                className="hidden"
+                onChange={handleRefSelect}
+              />
               <div className="flex items-center gap-2">
-                <input
-                  ref={refInputRef}
-                  type="file"
-                  accept="image/png,image/jpeg,image/webp,image/bmp"
-                  className="hidden"
-                  onChange={handleRefSelect}
-                />
                 {refUrl ? (
                   <img
                     src={refUrl}
@@ -1552,7 +1625,7 @@ function LookTuneWorkspace({ draftId, onOpenNav }) {
                     <IconUpload className="h-3 w-3" />
                     {refFile ? '更换参考图' : '选择参考图'}
                   </button>
-                  {refFile ? (
+                  {styleMode === 'local' && refFile ? (
                     <button
                       type="button"
                       className="btn-primary px-2 py-1 text-[11px]"
@@ -1560,14 +1633,84 @@ function LookTuneWorkspace({ draftId, onOpenNav }) {
                       disabled={refBusy || locked}
                     >
                       {refBusy ? <Spinner className="h-3 w-3" /> : <IconWand className="h-3 w-3" />}
-                      {refBusy ? '分析中…' : 'AI 初步模拟'}
+                      {refBusy ? '分析中…' : '自动初调'}
                     </button>
+                  ) : null}
+                  {refFile && refUrl ? (
+                    <a
+                      href={refUrl}
+                      download={refFile.name || 'reference.png'}
+                      className="btn-ghost px-1.5 py-1 text-[10.5px]"
+                    >
+                      <IconDownload className="h-3 w-3" />
+                      保存参考图
+                    </a>
                   ) : null}
                 </div>
               </div>
               {refFile ? (
                 <div className="truncate text-[10.5px] text-faint" title={refFile.name}>
                   参考图：{refFile.name}
+                </div>
+              ) : null}
+              {styleMode === 'external' ? (
+                <div className="space-y-2 rounded-lg border border-line bg-bg/30 p-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {preview?.urls?.before ? (
+                      <a
+                        href={preview.urls.before}
+                        download={`base_${meta?.look_id || 'adobe_base'}.png`}
+                        className="btn px-2 py-1 text-[11px]"
+                      >
+                        <IconDownload className="h-3 w-3" />
+                        下载基础图
+                      </a>
+                    ) : (
+                      <span className="btn px-2 py-1 text-[11px] opacity-50">基础图加载中…</span>
+                    )}
+                    <button
+                      type="button"
+                      className="btn px-2 py-1 text-[11px]"
+                      onClick={copyStylePrompt}
+                    >
+                      <IconCopy className="h-3 w-3" />
+                      复制提示词
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost px-1.5 py-1 text-[10.5px]"
+                      onClick={() => setShowPrompt((v) => !v)}
+                    >
+                      {showPrompt ? '收起提示词' : '查看提示词'}
+                    </button>
+                  </div>
+                  <div className="text-[10px] leading-relaxed text-faint">
+                    把「基础图」「参考图」和提示词一起发给你自己的 AI（如 ChatGPT / Gemini / Claude / 豆包），再把 AI 返回的 JSON 粘贴到下面。
+                  </div>
+                  {showPrompt ? (
+                    <pre className="max-h-44 overflow-auto whitespace-pre-wrap rounded-md border border-line bg-bg/60 p-2 font-mono text-[10px] leading-relaxed text-dim">
+                      {EXTERNAL_STYLE_PROMPT}
+                    </pre>
+                  ) : null}
+                  <textarea
+                    className="field min-h-[88px] w-full resize-y font-mono text-[10.5px] leading-relaxed"
+                    placeholder='粘贴 AI 返回的 JSON，例如 {"exposure":0.2,"contrast":15,"temperature":8}'
+                    value={pastedText}
+                    onChange={(e) => setPastedText(e.target.value)}
+                    disabled={styleParsing || locked}
+                  />
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] text-faint">支持裸 JSON 或带 ```json 围栏的返回内容</span>
+                    <button
+                      type="button"
+                      className="btn-primary px-2.5 py-1 text-[11px]"
+                      onClick={runParsePasted}
+                      disabled={!pastedText.trim() || styleParsing || locked}
+                    >
+                      {styleParsing ? <Spinner className="h-3 w-3" /> : <IconWand className="h-3 w-3" />}
+                      {styleParsing ? '解析中…' : '解析并应用'}
+                    </button>
+                  </div>
                 </div>
               ) : null}
             </section>

@@ -285,3 +285,11 @@ export async function studioStyleSimulate(draftId, file) {
     body: buf,
   })
 }
+
+export function studioStyleParse(draftId, text) {
+  return apiFetch('/api/studio/style/parse', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ draft_id: draftId, text }),
+  })
+}

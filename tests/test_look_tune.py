@@ -355,6 +355,26 @@ class LookTuneTests(unittest.TestCase):
             self.assertIsInstance(sim.get("match_error"), (int, float))
             norm_sim = LE.normalize_controls({"adj": sim["adj"]}, recipe)
             self.assertEqual(norm_sim["adj"]["strength"], 100.0)
+            # 外部 AI 返回文本解析：围栏 JSON + 未知字段 + 非法字符串
+            ai_text = (
+                "```json\n"
+                '{"exposure":0.4,"contrast":20,"temperature":350,"note":"bad","bogus":1,'
+                '"curves":{"rgb":[[0,0],[0.5,0.55],[1,1]]}}\n'
+                "```"
+            )
+            st, parsed = req("POST", "/api/studio/style/parse",
+                json.dumps({"draft_id": did, "text": ai_text}).encode("utf-8"),
+                {"Content-Type": "application/json"})
+            self.assertEqual(st, 200, parsed)
+            self.assertAlmostEqual(parsed["adj"]["exposure"], 0.4, places=4)
+            self.assertEqual(parsed["adj"]["contrast"], 20)
+            self.assertEqual(parsed["adj"]["temperature"], 100)  # 越界被规范化为上限
+            self.assertIn("bogus", parsed["ignored"])
+            self.assertIn("note", parsed["ignored"])
+            st_bad, bad = req("POST", "/api/studio/style/parse",
+                json.dumps({"draft_id": did, "text": "not a json"}).encode("utf-8"),
+                {"Content-Type": "application/json"})
+            self.assertEqual(st_bad, 400, bad)
             st, patched = req("PATCH", f"/api/studio/drafts/{did}",
                               json.dumps({"look_controls": {"adj": moderate_adj()}}).encode(),
                               {"Content-Type": "application/json"})

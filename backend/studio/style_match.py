@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import io
+import json
 import threading
 from collections import OrderedDict
 
@@ -204,3 +205,108 @@ def simulate(base_recipe: dict, data: bytes, filename: str = "") -> dict:
     if ref_rgb.shape[0] < 4 or ref_rgb.shape[1] < 4:
         raise ValueError("参考图尺寸过小")
     return _simulate_from_arrays(base_recipe, ref_rgb.reshape(-1, 3))
+
+
+_KNOWN_KEYS = set(C.DEFAULT_PRE_ADJUST.keys()) - {"curves"}
+
+
+def _clean_curves(raw) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    out = {}
+    for channel in ("rgb", "r", "g", "b"):
+        pts = raw.get(channel)
+        if not isinstance(pts, (list, tuple)):
+            continue
+        clean = []
+        for pt in pts:
+            if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+                continue
+            try:
+                x = float(pt[0])
+                y = float(pt[1])
+            except (TypeError, ValueError):
+                continue
+            clean.append([min(1.0, max(0.0, x)), min(1.0, max(0.0, y))])
+        if clean:
+            out[channel] = clean
+    return out or None
+
+
+def parse_external_text(text: str) -> dict:
+    """解析外部 AI 返回的文本/JSON，校验并归一化为完整 pre_adjust。"""
+    if not isinstance(text, str):
+        raise ValueError("返回内容必须是文本")
+    raw = text.strip()
+    if not raw:
+        raise ValueError("请先粘贴 AI 返回的内容")
+    if len(raw) > 200_000:
+        raise ValueError("粘贴内容过长")
+    obj = None
+    decoder = json.JSONDecoder()
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            obj = parsed
+    except Exception:
+        pass
+    if obj is None:
+        for idx, ch in enumerate(raw):
+            if ch != "{":
+                continue
+            try:
+                parsed, _end = decoder.raw_decode(raw[idx:])
+            except Exception:
+                continue
+            if isinstance(parsed, dict):
+                obj = parsed
+                break
+    if obj is None:
+        raise ValueError("未在返回内容中找到 JSON 对象，请让 AI 只输出 JSON")
+    for wrapper in ("adj", "pre_adjust", "parameters", "params", "suggested", "suggestion", "result"):
+        if isinstance(obj.get(wrapper), dict):
+            obj = obj[wrapper]
+            break
+    cleaned = {}
+    curves = None
+    ignored = []
+    for key, value in obj.items():
+        if key == "curves":
+            curves = _clean_curves(value)
+            continue
+        if key not in _KNOWN_KEYS:
+            ignored.append(str(key))
+            continue
+        if isinstance(value, bool):
+            ignored.append(key)
+            continue
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            ignored.append(key)
+            continue
+        if not np.isfinite(num):
+            ignored.append(key)
+            continue
+        cleaned[key] = num
+    if not cleaned and not curves:
+        raise ValueError("返回的 JSON 中没有可识别的调色参数")
+    merged = copy.deepcopy(C.DEFAULT_PRE_ADJUST)
+    merged.update(cleaned)
+    if curves:
+        base_curves = copy.deepcopy(C.DEFAULT_PRE_ADJUST.get("curves") or {})
+        base_curves.update(curves)
+        merged["curves"] = base_curves
+    try:
+        adj = C.normalize_pre_adjust(merged)
+    except ValueError:
+        merged.pop("curves", None)
+        adj = C.normalize_pre_adjust(merged)
+        ignored.append("curves")
+    applied = sorted(cleaned.keys()) + (["curves"] if curves and "curves" not in ignored else [])
+    return {
+        "adj": adj,
+        "applied": applied,
+        "applied_count": len(applied),
+        "ignored": ignored[:30],
+    }

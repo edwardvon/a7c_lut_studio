@@ -9,4 +9,4 @@ if (-not (Test-Path 'static/index.html')) {
     Pop-Location
 }
 
-python backend/server.py --host 127.0.0.1 --port 8765
+python backend/server.py --host 0.0.0.0 --port 8765
