@@ -508,10 +508,20 @@ def compute_review_curves(draft: dict, folder: Path, params_out: dict,
         post = np.clip(pre, 0.0, 1.0)
     target_luma = np.clip(target @ _DISPLAY_LUMA, 0.0, 1.0)
     model_luma = np.clip(post @ _DISPLAY_LUMA, 0.0, 1.0)
+
+    def _rgb_channels(rgb):
+        arr = np.clip(np.asarray(rgb, dtype=np.float64), 0.0, 1.0)
+        return {
+            ch: [round(float(v), 4) for v in arr[:, i]]
+            for i, ch in enumerate(("r", "g", "b"))
+        }
+
     return {
         "curve_axis": "standard_display_ref",
         "target_curve": [round(float(v), 4) for v in target_luma],
         "model_curve": [round(float(v), 4) for v in model_luma],
+        "target_rgb": _rgb_channels(target),
+        "model_rgb": _rgb_channels(post),
     }
 
 
@@ -1151,6 +1161,8 @@ def _summary_from_result(result: dict) -> dict:
             "gamma_curve": (result.get("recipe_summary") or {}).get("gamma_curve") or [],
             "target_curve": (result.get("recipe_summary") or {}).get("target_curve") or [],
             "model_curve": (result.get("recipe_summary") or {}).get("model_curve") or [],
+            "target_rgb": (result.get("recipe_summary") or {}).get("target_rgb"),
+            "model_rgb": (result.get("recipe_summary") or {}).get("model_rgb"),
             "curve_axis": (result.get("recipe_summary") or {}).get("curve_axis"),
             "fit": (result.get("recipe_summary") or {}).get("fit")
             or result.get("fit_info") or {},
@@ -1242,6 +1254,8 @@ def run_training(drafts_root: Path, draft_id: str, progress) -> dict:
         result["recipe_summary"]["curve_axis"] = curves.get("curve_axis")
         result["recipe_summary"]["target_curve"] = curves["target_curve"]
         result["recipe_summary"]["model_curve"] = curves["model_curve"]
+        result["recipe_summary"]["target_rgb"] = curves.get("target_rgb")
+        result["recipe_summary"]["model_rgb"] = curves.get("model_rgb")
     except Exception:
         result["recipe_summary"]["target_curve"] = []
         result["recipe_summary"]["model_curve"] = []

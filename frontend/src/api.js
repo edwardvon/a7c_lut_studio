@@ -232,6 +232,18 @@ export function studioDraftResult(id) {
   return apiFetch(`/api/studio/drafts/${encodeURIComponent(id)}/result`)
 }
 
+export async function studioReviewImage(id, file) {
+  const buf = await file.arrayBuffer()
+  return apiFetch(
+    `/api/studio/drafts/${encodeURIComponent(id)}/review-image?filename=${encodeURIComponent(file.name || 'review.jpg')}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: buf,
+    },
+  )
+}
+
 export function studioApproveDraft(id, body) {
   return apiFetch(`/api/studio/drafts/${encodeURIComponent(id)}/approve`, {
     method: 'POST',

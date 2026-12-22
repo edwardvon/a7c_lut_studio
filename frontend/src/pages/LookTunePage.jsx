@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import {
   apiFetch,
-  studioApproveDraft,
   studioConfig,
   studioCopyDraft,
   studioDeleteDraft,
@@ -35,7 +34,6 @@ import SplitCompare from '../components/SplitCompare.jsx'
 import {
   IconAlert,
   IconChevronLeft,
-  IconCircleCheck,
   IconCopy,
   IconDownload,
   IconImage,
@@ -98,36 +96,6 @@ const FALLBACK_ADJ = {
   split_highlight_hue: 40, split_highlight_sat: 0, split_balance: 0,
   strength: 100,
   curves: IDENTITY_CURVES,
-}
-
-function byteLen(text) {
-  return new TextEncoder().encode(String(text || '')).length
-}
-
-function validateMetaClient(meta) {
-  let err = ''
-  const name = String(meta?.look_name ?? '')
-  if (!name.trim()) err = '显示名不能为空'
-  else if (byteLen(name) > 63) err = '显示名最长 63 字节（UTF-8）'
-  else if (/[\u0000-\u001f\u007f]/.test(name)) err = '显示名不能包含控制字符'
-  if (err) return err
-  const lid = String(meta?.look_id ?? '')
-  if (!lid.trim()) err = '唯一 ID 不能为空'
-  else if (byteLen(lid) > 31) err = '唯一 ID 最长 31 字节（UTF-8）'
-  else if (/[\u0000-\u001f\u007f]/.test(lid)) err = '唯一 ID 不能包含控制字符'
-  if (err) return err
-  const rev = Number(meta?.revision)
-  if (!Number.isInteger(rev) || rev < 1 || rev > 4294967295) err = '修订号需为 1..4294967295 的整数'
-  return err
-}
-
-function suggestPackName(meta) {
-  const clean = (text) => Array.from(String(text || ''))
-    .filter((ch) => ch.charCodeAt(0) < 128 && /[A-Za-z0-9._-]/.test(ch))
-    .join('')
-    .replace(/^[._-]+|[._-]+$/g, '')
-    .slice(0, 56)
-  return clean(meta?.look_name) || clean(meta?.look_id) || 'tuned_look'
 }
 
 function preloadImage(src) {
@@ -775,14 +743,12 @@ function LookTuneHome() {
 
 function LookTuneWorkspace({ draftId, onOpenNav }) {
   const toast = useToast()
-  const confirm = useConfirm()
   const navigate = useNavigate()
   const [draft, setDraft] = useState(null)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
   const [controls, setControls] = useState(null)
   const [meta, setMeta] = useState(null)
-  const [metaError, setMetaError] = useState('')
   const [cfg, setCfg] = useState(null)
   const [builtins, setBuiltins] = useState([])
   const [builtinId, setBuiltinId] = useState('iso100')
@@ -806,12 +772,9 @@ function LookTuneWorkspace({ draftId, onOpenNav }) {
   const [viewMode, setViewMode] = useState('split')
   const [saveState, setSaveState] = useState('idle')
   const [saveError, setSaveError] = useState('')
-  const [approving, setApproving] = useState(false)
-  const [packName, setPackName] = useState('')
-  const [packTouched, setPackTouched] = useState(false)
+  const [panelTab, setPanelTab] = useState('tune')
 
   const controlsRef = useRef(null)
-  const metaRef = useRef(null)
   const draftRef = useRef(null)
   const imageRef = useRef({ kind: 'builtin', id: 'iso100' })
   const seqRef = useRef(0)
@@ -822,7 +785,6 @@ function LookTuneWorkspace({ draftId, onOpenNav }) {
   const finalTimerRef = useRef(null)
   const finalInFlightRef = useRef(false)
   const finalPendingRef = useRef(null)
-  const metaTimerRef = useRef(null)
   const savingRef = useRef(false)
   const pendingSaveRef = useRef(null)
   const saveChainRef = useRef(Promise.resolve())
@@ -940,29 +902,6 @@ function LookTuneWorkspace({ draftId, onOpenNav }) {
     return chain
   }, [draftId])
 
-  const flushMeta = useCallback(async () => {
-    if (metaTimerRef.current) {
-      clearTimeout(metaTimerRef.current)
-      metaTimerRef.current = null
-    }
-    const current = metaRef.current
-    if (!current) return
-    const err = validateMetaClient(current)
-    if (err) throw new Error(err)
-    const res = await studioPatchDraft(draftId, {
-      meta: {
-        look_name: current.look_name,
-        look_id: current.look_id,
-        revision: Number(current.revision),
-      },
-    })
-    setDraft(res.draft)
-    draftRef.current = res.draft
-    const nextMeta = res.draft?.meta || current
-    metaRef.current = nextMeta
-    setMeta(nextMeta)
-  }, [draftId])
-
   const schedulePreview = useCallback(() => {
     // 拖动期间按节流持续发快速预览（仅网格拟合），停手后再做一次高精度联合细化
     if (!fastTimerRef.current) {
@@ -1019,8 +958,6 @@ function LookTuneWorkspace({ draftId, onOpenNav }) {
           short_code: d.draft.meta?.short_code || '',
         }
         setMeta(initialMeta)
-        metaRef.current = initialMeta
-        setPackName(suggestPackName(initialMeta))
         setCfg(conf)
         setBuiltins(bis.items || [])
         imageRef.current = { kind: 'builtin', id: 'iso100' }
@@ -1038,7 +975,6 @@ function LookTuneWorkspace({ draftId, onOpenNav }) {
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
       if (fastTimerRef.current) clearTimeout(fastTimerRef.current)
       if (finalTimerRef.current) clearTimeout(finalTimerRef.current)
-      if (metaTimerRef.current) clearTimeout(metaTimerRef.current)
     }
   }, [draftId, queueFastPreview, queueFinalPreview])
 
@@ -1109,6 +1045,7 @@ function LookTuneWorkspace({ draftId, onOpenNav }) {
       const cur = controlsRef.current
       if (!cur || !res?.adj) return
       applyControls({ ...cur, adj: res.adj })
+      setPanelTab('tune')
       toast.success('已根据参考图生成初始调色，可继续手动微调')
     } catch (e) {
       toast.error(e.message || '参考图风格分析失败')
@@ -1135,6 +1072,7 @@ function LookTuneWorkspace({ draftId, onOpenNav }) {
       const cur = controlsRef.current
       if (!cur || !res?.adj) return
       applyControls({ ...cur, adj: res.adj })
+      setPanelTab('tune')
       const n = res.applied_count || 0
       const ig = res.ignored?.length || 0
       toast.success(`已应用返回参数（${n} 项${ig ? `，忽略 ${ig} 项未知字段` : ''}）`)
@@ -1148,107 +1086,21 @@ function LookTuneWorkspace({ draftId, onOpenNav }) {
   const baseGamma = draft?.look?.base?.gamma96 || []
   const effGamma = preview?.effective?.gamma96 || baseGamma
 
-  const handleMetaField = (key, value) => {
-    if (locked) return
-    const next = { ...(metaRef.current || {}), [key]: value }
-    metaRef.current = next
-    setMeta(next)
-    const err = validateMetaClient(next)
-    setMetaError(err)
-    if (err) return
-    if (metaTimerRef.current) clearTimeout(metaTimerRef.current)
-    metaTimerRef.current = setTimeout(async () => {
-      try {
-        const res = await studioPatchDraft(draftId, {
-          meta: {
-            look_name: next.look_name,
-            look_id: next.look_id,
-            revision: Number(next.revision),
-          },
-        })
-        setDraft(res.draft)
-        draftRef.current = res.draft
-        setMetaError('')
-      } catch (e) {
-        setMetaError(e.message || '滤镜信息保存失败')
-      }
-    }, 550)
-  }
-
-  const handleExport = async (fmt) => {
+  const handleGoApprove = async () => {
+    if (!draft) return
     try {
       await flushSave()
-      if (!locked) await flushMeta()
-      const resp = await fetch(`/api/studio/drafts/${encodeURIComponent(draftId)}/export?format=${fmt}`)
-      if (!resp.ok) {
-        let msg = `导出失败 (${resp.status})`
-        try {
-          const data = await resp.json()
-          msg = data.message || msg
-        } catch {
-          /* ignore */
-        }
-        throw new Error(msg)
-      }
-      const blob = await resp.blob()
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = `${(metaRef.current?.look_id || 'look')}_${fmt}.bin`
-      document.body.appendChild(a)
-      a.click()
-      a.remove()
-      URL.revokeObjectURL(url)
-      toast.success(`已导出 ${fmt} 包`)
     } catch (e) {
-      toast.error(e.message || '导出失败')
-    }
-  }
-
-  const handleApprove = async () => {
-    if (!draft || locked) return
-    if (!packName.trim()) {
-      toast.warn('请填写入库包名')
+      toast.error(e.message || '保存失败，请重试')
       return
     }
-    const mErr = validateMetaClient(metaRef.current || {})
-    if (mErr) {
-      toast.error(mErr)
-      return
-    }
-    setApproving(true)
-    try {
-      await flushSave()
-      await flushMeta()
-      let res
-      try {
-        res = await studioApproveDraft(draftId, { pack_name: packName.trim() })
-      } catch (e) {
-        if (e.code !== 'quality_gate') throw e
-        const ok = await confirm({
-          title: '烘焙质量门禁未通过',
-          message: `${e.message || '烘焙精度未通过'}。仍要强制入库吗？记录中会保留该信息。`,
-          confirmText: '强制入库',
-          danger: true,
-        })
-        if (!ok) return
-        res = await studioApproveDraft(draftId, { pack_name: packName.trim(), force: true })
-      }
-      setDraft(res.draft)
-      draftRef.current = res.draft
-      toast.success(res.duplicate ? '已关联素材库中的同名包' : '已入库到素材库')
-    } catch (e) {
-      toast.error(e.message || '入库失败')
-    } finally {
-      setApproving(false)
-    }
+    navigate(`/studio/look/${draftId}/approve`)
   }
 
   const handleCopy = async () => {
     if (!draft) return
     try {
       await flushSave()
-      if (!locked) await flushMeta()
       const res = await studioCopyDraft(draftId)
       toast.success('已复制为新的微调草稿')
       if (res?.draft?.id) navigate(`/studio/look/${res.draft.id}`)
@@ -1284,7 +1136,6 @@ function LookTuneWorkspace({ draftId, onOpenNav }) {
   const summary = draft.report?.summary || {}
   const origin = draft.look?.origin || {}
   const statusInfo = STATUS_META[draft.status] || STATUS_META.preview
-  const pack = draft.result?.pack
   const beforeSrc = preview?.urls?.before
   const afterSrc = preview?.urls?.after
   const activeSrc = preview?.urls?.[viewMode]
@@ -1357,6 +1208,13 @@ function LookTuneWorkspace({ draftId, onOpenNav }) {
           <button type="button" className="btn px-2 py-1 text-[11px]" onClick={handleCopy}>
             <IconCopy className="h-3 w-3" />
             复制草稿
+          </button>
+          <button
+            type="button"
+            className="btn-primary px-2.5 py-1 text-[11.5px]"
+            onClick={handleGoApprove}
+          >
+            {locked ? '查看入库与导出 →' : '下一步：入库 →'}
           </button>
         </div>
       </div>
@@ -1549,25 +1407,32 @@ function LookTuneWorkspace({ draftId, onOpenNav }) {
 
         </div>
 
-        {/* 右：独立滚动的专业调参栏 */}
+        {/* 右：检视面板（调参 / 参考初调 / 入库） */}
         <div className="flex min-h-0 min-w-0 flex-col xl:h-full">
-          <div className="min-h-0 flex-1 space-y-3 xl:overflow-y-auto xl:pr-0.5">
-            {locked ? (
-              <Notice tone="good">
-                该微调草稿已入库封装（包「{pack?.name || draft.result?.pack_name}」），参数已锁定。
-                需要继续调整请点击顶部「复制草稿」生成新草稿。
-              </Notice>
-            ) : null}
-            {qualityWarnings.length ? (
-              <div className="space-y-1">
-                {qualityWarnings.map((w) => (
-                  <Notice key={`${w.key}-${w.detail}`} tone={w.severity === 'error' ? 'bad' : 'warn'}>
-                    {w.label}：{w.detail}
-                  </Notice>
+          <section className="panel flex min-h-0 flex-1 flex-col overflow-hidden">
+            <div className="flex flex-none items-center border-b border-line px-3 py-2">
+              <div className="grid flex-1 grid-cols-2 gap-0.5 rounded-lg border border-line bg-bg/50 p-0.5">
+                {[
+                  ['tune', '调参'],
+                  ['auto', '参考初调'],
+                ].map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setPanelTab(key)}
+                    className={cn(
+                      'rounded-md px-2 py-1 text-[11.5px] font-medium transition-colors',
+                      panelTab === key ? 'bg-panel3 text-ink' : 'text-dim hover:text-ink',
+                    )}
+                  >
+                    {label}
+                  </button>
                 ))}
               </div>
-            ) : null}
-            <section className="panel space-y-2.5 p-3.5">
+            </div>
+            <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3.5">
+            {panelTab === 'auto' ? (
+            <div className="space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5">
                   <IconWand className="h-3.5 w-3.5 text-accent" />
@@ -1593,8 +1458,8 @@ function LookTuneWorkspace({ draftId, onOpenNav }) {
               </div>
               <p className="text-[10.5px] leading-relaxed text-faint">
                 {styleMode === 'external'
-                  ? '下载基础图，连同参考图与你自己的 AI 对话（使用下方提示词），把返回的 JSON 粘贴回来解析应用。不接入、不保存任何 API Key。'
-                  : '上传参考图，从源 Base Look 的渲染样本中匹配影调、色偏、饱和度与阴影/高光色调，直接生成本地初始调色参数。'}
+                  ? '把基础图、参考图和提示词发给你自己的 AI，再粘贴返回的 JSON。不接入、不保存任何 API Key。'
+                  : '上传参考图，本地匹配影调、色偏、饱和度与阴影/高光色调，生成初始调色参数。'}
               </p>
               <input
                 ref={refInputRef}
@@ -1713,30 +1578,75 @@ function LookTuneWorkspace({ draftId, onOpenNav }) {
                   </div>
                 </div>
               ) : null}
-            </section>
-
-            <section className="panel p-4">
-            <div className="mb-3 flex items-center justify-between gap-2">
-              <div>
-                <div className="text-[13px] font-semibold text-ink">专业微调</div>
-                <div className="mt-0.5 text-[11px] text-faint">
-                  与预调节同款影调 / 曲线 / 色彩 / 颜色混合 / 分离色调控件；完整烘焙进机内 Look
-                </div>
-              </div>
-              <button
-                type="button"
-                className="btn-ghost shrink-0 px-2 py-1 text-[11.5px]"
-                onClick={resetControl}
-                disabled={locked}
-              >
-                <IconRefresh className="h-3 w-3" />
-                重置全部
-              </button>
             </div>
-            <Notice tone="info" className="mb-3">
-              所有专业参数（含 HSL、分离色调、分通道 R/G/B 曲线）都会由烘焙模型写进 405 网格残差，在合法范围内联合细化 matrix / gamma96 / coef8，保留源 Look 的 defaults 与整体风格；预览直接渲染烘焙后的 Look，与机内导出一致。
-            </Notice>
-            {cfg?.pre_adjust_defs?.length ? (
+            ) : (
+            <>
+            {locked ? <Notice tone="good">已入库并锁定；继续调整请先复制草稿。</Notice> : null}
+            <section className="space-y-2 rounded-lg border border-line bg-bg/45 p-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[12px] font-semibold text-ink">烘焙精度</span>
+                {preview?.bake?.identity ? <Badge tone="default">未调节</Badge> : null}
+                {preview?.bake && !preview.bake.identity ? (
+                  <Badge tone={
+                    preview.bake.metrics?.de00_mean > 3.0 || preview.bake.metrics?.de00_p95 > 8.0
+                      ? 'bad' : 'info'
+                  }>
+                    {preview.bake.candidate === 'display-map' ? '显示域映射 + 网格' : '源 Look + 网格'}
+                    {preview.bake.fast ? ' · 快速预览' : ''}
+                    {preview.bake.refined ? ' · 联合细化' : ''}
+                  </Badge>
+                ) : null}
+              </div>
+              {preview?.bake?.identity ? (
+                <div className="text-[11px] text-faint">未调节，保持源 Look 原配方。</div>
+              ) : preview?.bake?.metrics ? (
+                <>
+                  <div className="grid grid-cols-3 gap-2 text-center">
+                    <div>
+                      <div className="font-mono text-[14px] text-ink">{Number(preview.bake.metrics.de00_mean).toFixed(2)}</div>
+                      <div className="text-[10px] text-faint">ΔE00 均值</div>
+                    </div>
+                    <div>
+                      <div className="font-mono text-[14px] text-ink">{Number(preview.bake.metrics.de00_p95).toFixed(2)}</div>
+                      <div className="text-[10px] text-faint">P95</div>
+                    </div>
+                    <div>
+                      <div className="font-mono text-[14px] text-ink">{Number(preview.bake.grid_rail_pct ?? 0).toFixed(1)}%</div>
+                      <div className="text-[10px] text-faint">网格顶轨</div>
+                    </div>
+                  </div>
+                  <div className="text-[10.5px] text-faint">通过阈值：均值 ≤1.5 · P95 ≤4.0 · 顶轨 &lt;10%</div>
+                </>
+              ) : (
+                <div className="text-[11px] text-faint">修改参数后自动更新精度指标。</div>
+              )}
+            </section>
+            {qualityWarnings.length ? (
+              <div className="space-y-1">
+                {qualityWarnings.map((w) => (
+                  <Notice key={`${w.key}-${w.detail}`} tone={w.severity === 'error' ? 'bad' : 'warn'}>
+                    {w.label}：{w.detail}
+                  </Notice>
+                ))}
+              </div>
+            ) : null}
+            <section className="space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-[13px] font-semibold text-ink">专业微调</div>
+                  <div className="mt-0.5 text-[11px] text-faint">影调 / 曲线 / 色彩 / 颜色混合 / 分离色调</div>
+                </div>
+                <button
+                  type="button"
+                  className="btn-ghost shrink-0 px-2 py-1 text-[11.5px]"
+                  onClick={resetControl}
+                  disabled={locked}
+                >
+                  <IconRefresh className="h-3 w-3" />
+                  重置全部
+                </button>
+              </div>
+              {cfg?.pre_adjust_defs?.length ? (
               <PreAdjustPanel
                 defs={cfg.pre_adjust_defs}
                 groups={cfg.pre_adjust_groups || []}
@@ -1754,183 +1664,11 @@ function LookTuneWorkspace({ draftId, onOpenNav }) {
                 正在加载预调控件配置…
               </div>
             )}
-          </section>
-
-          <section className="panel space-y-2 p-4">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[13px] font-semibold text-ink">色彩烘焙模型</span>
-              {preview?.bake?.identity ? <Badge tone="default">未调节</Badge> : null}
-              {preview?.bake && !preview.bake.identity ? (
-                <Badge tone={
-                  preview.bake.metrics?.de00_mean > 3.0 || preview.bake.metrics?.de00_p95 > 8.0
-                    ? 'bad' : 'info'
-                }>
-                  {preview.bake.candidate === 'display-map' ? '显示域映射 + 网格' : '源 Look + 网格'}
-                  {preview.bake.fast ? ' · 快速预览' : ''}
-                  {preview.bake.refined ? ' · 联合细化' : ''}
-                </Badge>
-              ) : null}
-            </div>
-            {preview?.bake?.identity ? (
-              <Notice tone="good">当前未调节，直接保持源 Look 原配方（零误差）。</Notice>
-            ) : preview?.bake?.metrics ? (
-              <>
-                <div className="grid grid-cols-3 gap-2 text-center">
-                  <div className="rounded-lg border border-line bg-bg/40 px-2 py-2">
-                    <div className="font-mono text-[15px] text-ink">{Number(preview.bake.metrics.de00_mean).toFixed(2)}</div>
-                    <div className="text-[10px] text-faint">ΔE00 均值</div>
-                  </div>
-                  <div className="rounded-lg border border-line bg-bg/40 px-2 py-2">
-                    <div className="font-mono text-[15px] text-ink">{Number(preview.bake.metrics.de00_p95).toFixed(2)}</div>
-                    <div className="text-[10px] text-faint">P95</div>
-                  </div>
-                  <div className="rounded-lg border border-line bg-bg/40 px-2 py-2">
-                    <div className="font-mono text-[15px] text-ink">{Number(preview.bake.grid_rail_pct ?? 0).toFixed(1)}%</div>
-                    <div className="text-[10px] text-faint">网格顶轨</div>
-                  </div>
-                </div>
-                <p className="text-[10.5px] leading-relaxed text-faint">
-                  全色域验证集（合成色立体 + 内置 RAW 像素，含极端合成色）：对比“源 Look + 预调节目标”与“烘焙后机内渲染”，并联合细化 matrix/gamma96/coef8 + 405 网格。
-                  均值 ≤1.5 / P95 ≤4.0 且顶轨 &lt;10% 为通过；超出会给出提示或入库阻断（可强制）。
-                </p>
-              </>
-            ) : (
-              <p className="text-[11px] text-faint">修改任意参数后自动建立烘焙模型并更新精度指标。</p>
+            </section>
+            </>
             )}
-          </section>
-
-          <section className="panel space-y-2.5 p-4">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[13px] font-semibold text-ink">滤镜信息</span>
-              <span className="text-[10.5px] text-faint">新 Look 默认 revision=1</span>
             </div>
-            <label className="block space-y-1">
-              <span className="flex items-center justify-between gap-2 text-[11.5px]">
-                <span className="text-dim">机内显示名</span>
-                <span className={cn('font-mono text-[10.5px]', byteLen(meta.look_name) > 63 ? 'text-bad' : 'text-faint')}>
-                  {byteLen(meta.look_name)} / 63 B
-                </span>
-              </span>
-              <input
-                className="field py-1.5"
-                value={meta.look_name ?? ''}
-                disabled={locked}
-                spellCheck={false}
-                onChange={(e) => handleMetaField('look_name', e.target.value)}
-              />
-            </label>
-            <label className="block space-y-1">
-              <span className="flex items-center justify-between gap-2 text-[11.5px]">
-                <span className="text-dim">唯一 ID（新 Look，不覆盖原 Look）</span>
-                <span className={cn('font-mono text-[10.5px]', byteLen(meta.look_id) > 31 ? 'text-bad' : 'text-faint')}>
-                  {byteLen(meta.look_id)} / 31 B
-                </span>
-              </span>
-              <input
-                className="field py-1.5 font-mono text-[12px]"
-                value={meta.look_id ?? ''}
-                disabled={locked}
-                spellCheck={false}
-                onChange={(e) => handleMetaField('look_id', e.target.value)}
-              />
-            </label>
-            <label className="block space-y-1">
-              <span className="text-[11.5px] text-dim">修订号</span>
-              <input
-                type="number"
-                min={1}
-                max={4294967295}
-                className="field py-1.5 font-mono text-[12px]"
-                value={meta.revision ?? 1}
-                disabled={locked}
-                onChange={(e) => handleMetaField('revision', e.target.value === '' ? '' : Number(e.target.value))}
-              />
-            </label>
-            {metaError ? <span className="block text-[11px] text-bad">{metaError}</span> : null}
           </section>
-
-          <section className="panel space-y-3 p-4">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[13px] font-semibold text-ink">验收与入库</span>
-              {locked ? <Badge tone="good">已入库</Badge> : <Badge tone="warn">待验收</Badge>}
-            </div>
-
-            <div className="grid gap-2">
-              <button
-                type="button"
-                className="btn justify-center"
-                onClick={() => handleExport('v2')}
-              >
-                <IconDownload className="h-3.5 w-3.5" />
-                导出 v2 包（默认）
-              </button>
-              <button
-                type="button"
-                className="btn justify-center"
-                onClick={() => handleExport('v1')}
-              >
-                <IconDownload className="h-3.5 w-3.5" />
-                导出 v1 兼容包
-              </button>
-              <span className="text-[10.5px] leading-relaxed text-faint">
-                v2 含 coef24 动态色度，为当前相机生态默认；v1 为 2156 B/条兼容格式（社区旧版壳/工具），导出会丢弃 coef24。
-              </span>
-            </div>
-
-            {locked && pack ? (
-              <>
-                <Notice tone="good">
-                  已入库：包「{pack.name}」#{pack.id}（{fmtSize(pack.size)}）
-                </Notice>
-                <div className="grid gap-2">
-                  <a className="btn justify-center" href={`/api/library/packs/${pack.id}/download`} download>
-                    <IconDownload className="h-3.5 w-3.5" />
-                    下载入库包（v2）
-                  </a>
-                  <a className="btn justify-center" href={`/api/library/packs/${pack.id}/download?format=v1`} download>
-                    <IconDownload className="h-3.5 w-3.5" />
-                    下载 v1 兼容包
-                  </a>
-                  <Link to="/library" className="btn-primary justify-center">
-                    前往素材库查看
-                  </Link>
-                </div>
-              </>
-            ) : (
-              <>
-                <label className="block space-y-1">
-                  <span className="flex items-center justify-between text-[11.5px]">
-                    <span className="text-dim">入库包名</span>
-                    <span className="font-mono text-[10.5px] text-faint">{packName.length} / 56</span>
-                  </span>
-                  <input
-                    className="field py-1.5 font-mono text-[12px]"
-                    value={packName}
-                    maxLength={56}
-                    spellCheck={false}
-                    placeholder="例如 tuned_look"
-                    onChange={(e) => {
-                      setPackTouched(true)
-                      setPackName(e.target.value)
-                    }}
-                  />
-                  <span className="block text-[10.5px] leading-relaxed text-faint">
-                    入库生成单 Look ZVLOOK01 v2 包；不覆盖源 Look，素材库可查看详情并再次微调。
-                  </span>
-                </label>
-                <button
-                  type="button"
-                  className="btn-primary w-full justify-center py-2"
-                  disabled={approving || saveState === 'saving' || Boolean(metaError)}
-                  onClick={handleApprove}
-                >
-                  {approving ? <Spinner className="h-3.5 w-3.5" /> : <IconCircleCheck className="h-3.5 w-3.5" />}
-                  {approving ? '正在入库…' : '满意，入库为新 Look'}
-                </button>
-              </>
-            )}
-          </section>
-          </div>
         </div>
       </div>
     </div>

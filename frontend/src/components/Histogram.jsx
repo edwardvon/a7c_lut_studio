@@ -20,7 +20,7 @@ const CHANNELS = [
 ]
 
 /** 成片直方图：RGB 通道叠加 + 亮度曲线，并提示明显的高光 / 阴影裁切。 */
-export default function Histogram({ histogram, className, height = 84, compact = false }) {
+export default function Histogram({ histogram, className, height = 84, compact = false, title }) {
   const W = 300
   const H = 88
   const bins = histogram?.bins || 64
@@ -30,7 +30,7 @@ export default function Histogram({ histogram, className, height = 84, compact =
   return (
     <div className={cn('rounded-lg border border-line bg-bg/50', compact ? 'p-1.5' : 'p-2', className)}>
       <div className={cn('flex items-center justify-between gap-2', compact ? 'mb-1 text-[9.5px]' : 'mb-1 text-[10.5px]')}>
-        <span className="font-medium text-dim">{compact ? '直方图' : '直方图 · 当前效果'}</span>
+        <span className="font-medium text-dim">{title || (compact ? '直方图' : '直方图 · 当前效果')}</span>
         {histogram ? (
           <span className="flex items-center gap-2 text-faint">
             {clipLow >= 0.1 ? (

@@ -856,7 +856,9 @@ class StudioService:
         summary_recipe = data.setdefault("recipe_summary", {})
         if (summary_recipe.get("curve_axis") != "standard_display_ref"
                 or not summary_recipe.get("target_curve")
-                or not summary_recipe.get("model_curve")):
+                or not summary_recipe.get("model_curve")
+                or not summary_recipe.get("target_rgb")
+                or not summary_recipe.get("model_rgb")):
             try:
                 from . import training as T
                 gm = ((summary_recipe.get("fit") or {}).get("grid_model")
@@ -873,6 +875,8 @@ class StudioService:
                 summary_recipe["curve_axis"] = curves.get("curve_axis")
                 summary_recipe["target_curve"] = curves["target_curve"]
                 summary_recipe["model_curve"] = curves["model_curve"]
+                summary_recipe["target_rgb"] = curves.get("target_rgb")
+                summary_recipe["model_rgb"] = curves.get("model_rgb")
             except Exception:
                 pass
         if not data.get("quality"):
@@ -898,6 +902,137 @@ class StudioService:
         data["approved_at"] = res_meta.get("approved_at")
         data["look_meta"] = draft.get("meta")
         return data
+
+    def render_review_image(self, draft_id: str, filename: str, data: bytes) -> dict:
+        """对比验收阶段：用用户自选的 ARW / JPG / PNG / WebP 查看当前结果 Look 效果。"""
+        draft = self.get_draft(draft_id)
+        raw_name = str(filename or "").replace("\\", "/")
+        safe_name = Path(raw_name).name[:120] or "image"
+        ext = Path(safe_name).suffix.lower()
+        allowed = (".arw", ".jpg", ".jpeg", ".png", ".webp", ".bmp")
+        if ext not in allowed:
+            raise StudioError(400, "bad_request", "仅支持 .ARW / .JPG / .PNG / .WEBP 图片")
+        if not data:
+            raise StudioError(400, "bad_request", "缺少图片数据")
+        limit = 128 * 1024 * 1024 if ext == ".arw" else 40 * 1024 * 1024
+        if len(data) > limit:
+            raise StudioError(413, "too_large", "图片文件过大")
+        try:
+            folder = self.drafts.draft_dir(draft_id)
+        except DraftNotFound as exc:
+            raise StudioError(404, "not_found", str(exc)) from exc
+        result_path = folder / "result" / "result.json"
+        if not result_path.is_file():
+            raise StudioError(404, "no_result", "尚无训练结果，请先完成拟合")
+        result = _read_json(result_path) or {}
+        params_out = result.get("params_out")
+        if not isinstance(params_out, dict) or "matrix" not in params_out:
+            raise StudioError(422, "bad_result", "训练结果缺少配方参数")
+
+        import numpy as np
+        import render as R
+        from . import training as T
+
+        try:
+            base_pack = T.load_base_pack()
+        except Exception as exc:
+            raise StudioError(422, "training_not_ready", str(exc)) from exc
+        try:
+            tparams = T.load_training_params()
+            dcp_sat = float(tparams.get("dcp_target_sat", T.DCP_TARGET_SAT))
+        except Exception:
+            dcp_sat = T.DCP_TARGET_SAT
+
+        if ext == ".arw":
+            try:
+                arr, _orig_w, _orig_h = R._load_or_decode_arw(data, None, max_side=1100)
+            except R.ArwUnavailable as exc:
+                raise StudioError(422, "arw_unavailable", str(exc)) from exc
+            except Exception as exc:
+                raise StudioError(422, "bad_image", f"RAW 解码失败：{exc}") from exc
+            h, w = arr.shape[:2]
+            lin = np.asarray(arr, dtype=np.float64).reshape(-1, 3)
+            before_u8 = R._render_base(lin, R._stock_look(), R._clamp_adjust({}), (h, w, 3))
+            domain = "arw"
+        else:
+            try:
+                before_u8, w, h, _orig_w, _orig_h = R._decode_image(data, 1100)
+            except R.RenderError as exc:
+                raise StudioError(422, "bad_image", str(exc)) from exc
+            lin = R.srgb_to_base_linear(
+                np.asarray(before_u8, dtype=np.float64) / 255.0).reshape(-1, 3)
+            domain = "jpg"
+
+        try:
+            s2 = T.F.stage2(lin, base_pack["matrix_q10"], base_pack["gamma96"])
+            pipeline = T.TargetPipeline(
+                draft, folder, T.RAW_WHITE, dcp_target_sat=dcp_sat)
+            target = pipeline.target(lin, s2)
+        except T.TrainingError as exc:
+            raise StudioError(422, "bad_target", str(exc)) from exc
+        except Exception as exc:
+            raise StudioError(422, "bad_target", f"目标效果渲染失败：{exc}") from exc
+        target_u8 = np.clip(
+            target.reshape(h, w, 3) * 255.0 + 0.5, 0, 255).astype(np.uint8)
+
+        look = {
+            "matrix": params_out["matrix"],
+            "gamma96": params_out["gamma96"],
+            "model_coef8": params_out["coef8"],
+            "grid_enabled": bool(params_out.get("grid_enabled")),
+            "grid": params_out.get("grid_1620") or [],
+        }
+        try:
+            fitted_u8 = R._render_base(lin, look, T.NEUTRAL_ADJUST, (h, w, 3))
+        except Exception as exc:
+            raise StudioError(422, "render_failed", f"机内 Look 渲染失败：{exc}") from exc
+        diff_u8 = np.clip(
+            np.abs(fitted_u8.astype(np.int16) - target_u8.astype(np.int16)) * 4,
+            0, 255).astype(np.uint8)
+        out_dir = folder / "review_image"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for kind, arr_u8 in (("before", before_u8), ("target", target_u8),
+                             ("fitted", fitted_u8), ("diff", diff_u8)):
+            tmp = out_dir / f"{kind}.png.tmp"
+            tmp.write_bytes(R._png_bytes(arr_u8))
+            os.replace(tmp, out_dir / f"{kind}.png")
+        metrics = {}
+        try:
+            ev = T.F.evaluate(
+                fitted_u8.astype(np.float64) / 255.0,
+                target_u8.astype(np.float64) / 255.0,
+                T.F.luma_mask(target.reshape(-1, 3)))
+            metrics = {
+                "de00_mean": round(float(ev["de00_mean"]), 4),
+                "de00_p95": round(float(ev["de00_p95"]), 4),
+                "de76_mean": round(float(ev["de76_mean"]), 4),
+            }
+        except Exception:
+            metrics = {}
+        stamp = hashlib.sha256(data).hexdigest()[:12]
+        base_url = f"/api/studio/drafts/{draft_id}/review-image"
+        return {
+            "filename": safe_name,
+            "domain": domain,
+            "width": int(w),
+            "height": int(h),
+            "metrics": metrics,
+            "urls": {k: f"{base_url}/{k}?v={stamp}"
+                     for k in ("before", "target", "fitted", "diff")},
+        }
+
+    def review_image_file(self, draft_id: str, kind: str) -> bytes:
+        if kind not in ("before", "target", "fitted", "diff"):
+            raise StudioError(404, "not_found", "预览图不存在")
+        self.get_draft(draft_id)
+        try:
+            folder = self.drafts.draft_dir(draft_id)
+        except DraftNotFound as exc:
+            raise StudioError(404, "not_found", str(exc)) from exc
+        path = folder / "review_image" / f"{kind}.png"
+        if not path.is_file():
+            raise StudioError(404, "not_found", "尚未生成所选样张的对比预览")
+        return path.read_bytes()
 
     def result_file(self, draft_id: str, subpath: str) -> bytes:
         self.get_draft(draft_id)
@@ -990,14 +1125,19 @@ class StudioService:
             bundle = B.build_bundle([recipe], version=2)
         except (B.BundleError, ValueError) as exc:
             raise StudioError(422, "bad_pack", f"生成入库包失败：{exc}") from exc
+        def _ascii_part(value) -> str:
+            return "".join(
+                ch if (ch.isascii() and (ch.isalnum() or ch in "._-")) else "_"
+                for ch in str(value or "")
+            ).strip("._-")
+
         raw_name = body.get("pack_name")
         if raw_name is None or not str(raw_name).strip():
-            derived = "".join(
-                ch if (ch.isascii() and (ch.isalnum() or ch in "._-")) else "_"
-                for ch in str(meta.get("look_name") or "")
-            ).strip("._-")
-            pack_name = derived[:56] if derived else "tune_" + str(meta.get("look_id") or "look")
-            pack_name = pack_name.rstrip(".")
+            derived = _ascii_part(meta.get("look_name"))[:56]
+            if not derived:
+                id_part = _ascii_part(meta.get("look_id"))[:40]
+                derived = f"tune_{id_part}" if id_part else f"tune_{draft_id[:8]}"
+            pack_name = derived.rstrip(".")
         else:
             pack_name = str(raw_name).strip()
         from store import StoreError, validate_pack_name
@@ -1115,12 +1255,17 @@ class StudioService:
 
         raw_name = body.get("pack_name")
         if raw_name is None or not str(raw_name).strip():
-            derived = "".join(
-                ch if (ch.isascii() and (ch.isalnum() or ch in "._-")) else "_"
-                for ch in str(meta.get("look_name") or "")
-            ).strip("._-")
-            pack_name = derived[:56] if derived else "studio_" + str(meta.get("look_id") or "look")
-            pack_name = pack_name.rstrip(".")
+            def _ascii_part(value) -> str:
+                return "".join(
+                    ch if (ch.isascii() and (ch.isalnum() or ch in "._-")) else "_"
+                    for ch in str(value or "")
+                ).strip("._-")
+
+            derived = _ascii_part(meta.get("look_name"))[:56]
+            if not derived:
+                id_part = _ascii_part(meta.get("look_id"))[:40]
+                derived = f"studio_{id_part}" if id_part else f"studio_{draft_id[:8]}"
+            pack_name = derived[:56].rstrip(".")
         else:
             pack_name = str(raw_name).strip()
         from store import StoreError, validate_pack_name

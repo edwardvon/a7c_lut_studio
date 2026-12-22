@@ -16,10 +16,12 @@ import {
   studioListDrafts,
   studioPatchDraft,
   studioPreviewDraft,
+  studioReviewImage,
   studioStartTraining,
 } from '../api.js'
 import { useConfirm } from '../context/ConfirmContext.jsx'
 import { useToast } from '../context/ToastContext.jsx'
+import { useBareLayout } from '../context/ChromeContext.jsx'
 import {
   Badge,
   DropSurface,
@@ -32,6 +34,12 @@ import BuiltinPicker from '../components/BuiltinPicker.jsx'
 import CurveChart from '../components/CurveChart.jsx'
 import Histogram from '../components/Histogram.jsx'
 import PreAdjustPanel from '../components/PreAdjustPanel.jsx'
+import {
+  ColorDistributionChart,
+  ImageHistogramPanel,
+  MatrixHeatmap,
+  RgbResponseCurves,
+} from '../components/ReviewAnalysis.jsx'
 import SplitCompare from '../components/SplitCompare.jsx'
 import {
   IconAlert,
@@ -42,6 +50,7 @@ import {
   IconDownload,
   IconImage,
   IconInfo,
+  IconMenu,
   IconRefresh,
   IconSliders,
   IconTrash,
@@ -74,19 +83,6 @@ const RESULT_VIEWS = [
   { key: 'diff', label: '差异 ×4' },
 ]
 const SPLIT_LABELS = { all: '全部', train: '训练集', dev: '调参集', test: '测试集' }
-
-function suggestPackName(meta) {
-  const clean = (text) => Array.from(String(text || ''))
-    .map((ch) => (/[A-Za-z0-9._-]/.test(ch) ? ch : '_'))
-    .join('')
-    .replace(/^[._-]+|[._-]+$/g, '')
-    .slice(0, 56)
-  const fromName = clean(meta?.look_name)
-  if (fromName && /[A-Za-z0-9]/.test(fromName)) return fromName
-  const fromId = clean(meta?.look_id)
-  if (fromId && /[A-Za-z0-9]/.test(fromId)) return fromId
-  return 'studio_look'
-}
 
 function fmtNum(value, digits = 2) {
   if (value === null || value === undefined || Number.isNaN(Number(value))) return '—'
@@ -303,8 +299,9 @@ function StudioSteps({ step, maxStep, onJump }) {
 }
 
 const PRECISE_TRAINING_ENABLED = false
+const CUSTOM_REVIEW_KEY = '__custom__'
 
-export default function StudioPage() {
+export default function StudioPage({ onOpenNav } = {}) {
   const toast = useToast()
   const confirm = useConfirm()
   const navigate = useNavigate()
@@ -314,6 +311,7 @@ export default function StudioPage() {
   const [drafts, setDrafts] = useState([])
   const [draftsLoading, setDraftsLoading] = useState(true)
   const [activeId, setActiveId] = useState(null)
+  useBareLayout(Boolean(activeId))
   const [draft, setDraft] = useState(null)
   const [draftLoading, setDraftLoading] = useState(false)
   const [step, setStep] = useState(1)
@@ -342,13 +340,17 @@ export default function StudioPage() {
   const [resultLoading, setResultLoading] = useState(false)
   const [resultView, setResultView] = useState('split')
   const [resultFrameKey, setResultFrameKey] = useState(null)
+  const [reviewCustom, setReviewCustom] = useState(null)
+  const [reviewCustomLoading, setReviewCustomLoading] = useState(false)
+  const [reviewCustomError, setReviewCustomError] = useState('')
+  const [analysisTab, setAnalysisTab] = useState('gamma')
   const [trainError, setTrainError] = useState('')
   const [starting, setStarting] = useState(false)
   const [approving, setApproving] = useState(false)
-  const [packName, setPackName] = useState('')
 
   const fileRef = useRef(null)
   const frameFileRef = useRef(null)
+  const reviewFileRef = useRef(null)
   const timerRef = useRef(null)
   const pendingRef = useRef(null)
   const savingRef = useRef(false)
@@ -364,6 +366,13 @@ export default function StudioPage() {
   useEffect(() => {
     draftRef.current = draft
   }, [draft])
+
+  useEffect(() => {
+    setReviewCustom(null)
+    setReviewCustomError('')
+    setReviewCustomLoading(false)
+    setAnalysisTab('gamma')
+  }, [activeId, result?.trained_at])
 
   const refreshDraftList = useCallback(async () => {
     try {
@@ -646,7 +655,6 @@ export default function StudioPage() {
     setResultFrameKey(null)
     setResultView('split')
     setTrainError('')
-    setPackName('')
     setStarting(false)
     setApproving(false)
   }
@@ -658,7 +666,6 @@ export default function StudioPage() {
       setResult(res)
       const keys = (res.frames || []).map((f) => f.key)
       setResultFrameKey((prev) => (prev && keys.includes(prev) ? prev : (keys[0] || null)))
-      setPackName((prev) => prev || suggestPackName(res.look_meta || draftRef.current?.meta))
     } catch (e) {
       toast.error(e.message || '读取训练结果失败')
       setResult(null)
@@ -686,7 +693,8 @@ export default function StudioPage() {
       draftRef.current = res.draft
       setSaveState('idle')
       if (res.draft.status === 'training') setStep(3)
-      else if (['awaiting', 'approved'].includes(res.draft.status) && res.draft.result) setStep(4)
+      else if (res.draft.status === 'approved' && res.draft.result) setStep(5)
+      else if (res.draft.status === 'awaiting' && res.draft.result) setStep(4)
     } catch (e) {
       toast.error(e.message || '读取草稿失败')
       if (e.status === 404) {
@@ -917,6 +925,34 @@ export default function StudioPage() {
     }
   }
 
+  const handleReviewFile = async (e) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file || !draft) return
+    if (!/\.(arw|jpg|jpeg|png|webp)$/i.test(file.name)) {
+      const msg = '仅支持 .ARW / .JPG / .PNG / .WEBP 图片'
+      setReviewCustomError(msg)
+      toast.error(msg)
+      return
+    }
+    setReviewCustomLoading(true)
+    setReviewCustomError('')
+    try {
+      const res = await studioReviewImage(draft.id, file)
+      setReviewCustom({ draftId: draft.id, ...res })
+      setResultFrameKey(CUSTOM_REVIEW_KEY)
+      toast.success(res.domain === 'arw'
+        ? '已用所选 RAW 生成对比预览'
+        : '已用所选图片生成对比预览（JPG/PNG 为近似管线）')
+    } catch (err) {
+      const msg = err.message || '所选图片渲染失败'
+      setReviewCustomError(msg)
+      toast.error(msg)
+    } finally {
+      setReviewCustomLoading(false)
+    }
+  }
+
   const handleDeleteFrame = async (frame) => {
     const ok = await confirm({
       title: '删除自定义 RAW？',
@@ -976,6 +1012,8 @@ export default function StudioPage() {
       syncListFromDraft(res.draft)
       setResult(null)
       setResultFrameKey(null)
+      setReviewCustom(null)
+      setReviewCustomError('')
       setStep(3)
       toast.success(mode === 'quick' ? '已开始快速拟合' : '已开始精训')
     } catch (e) {
@@ -1030,6 +1068,12 @@ export default function StudioPage() {
 
   const handleApprove = async () => {
     if (!draft || !result) return
+    if (Object.keys(metaErrors).length) {
+      toast.error('Look 信息不合法，请先修正名称、ID、短码或修订号')
+      setStep(5)
+      return
+    }
+    if (pendingRef.current) await flushSave()
     let force = approveErrors.length > 0
     if (approveWarnings.length) {
       const text = approveWarnings
@@ -1046,7 +1090,6 @@ export default function StudioPage() {
     setApproving(true)
     try {
       const submit = (forceFlag) => studioApproveDraft(draft.id, {
-        pack_name: packName.trim(),
         force: forceFlag,
       })
       let res
@@ -1108,7 +1151,7 @@ export default function StudioPage() {
 
   // ======================= 训练 / 验收派生状态 =======================
   const hasResult = Boolean(draft?.result) || Boolean(result) || ['awaiting', 'approved'].includes(draft?.status)
-  const maxStep = hasResult ? 4 : (cfg?.features?.train ? 3 : 2)
+  const maxStep = hasResult ? 5 : (cfg?.features?.train ? 3 : 2)
   const trainBusy = draft?.status === 'training'
   const jobActive = job && ['queued', 'running'].includes(job.status)
   const showTrainProgress = trainBusy || jobActive
@@ -1551,7 +1594,20 @@ export default function StudioPage() {
   )
 
   // ======================= 第 4 步：对比验收 =======================
-  const reviewFrame = (result?.frames || []).find((f) => f.key === resultFrameKey) || (result?.frames || [])[0]
+  const customReview = resultFrameKey === CUSTOM_REVIEW_KEY
+    && reviewCustom && reviewCustom.draftId === activeId ? reviewCustom : null
+  const reviewFrame = customReview
+    ? {
+      key: CUSTOM_REVIEW_KEY,
+      filename: customReview.filename,
+      width: customReview.width,
+      height: customReview.height,
+      urls: customReview.urls,
+      metrics: customReview.metrics || {},
+      custom: true,
+      domain: customReview.domain,
+    }
+    : (result?.frames || []).find((f) => f.key === resultFrameKey) || (result?.frames || [])[0]
   const reviewRecipe = result?.recipe_summary || {}
   const reviewParams = result?.params_out || {}
   const reviewTargetCurve = reviewRecipe.target_curve || []
@@ -1563,9 +1619,9 @@ export default function StudioPage() {
     || draft?.result?.recipe_summary?.grid_stats || null
   const reviewFit = reviewRecipe.fit || result?.fit_info || draft?.result?.recipe_summary?.fit || null
   const reviewAspect = reviewFrame ? `${reviewFrame.width} / ${reviewFrame.height}` : '3 / 2'
-  const reviewStageMaxWidth = reviewFrame
-    ? Math.round(480 * (reviewFrame.width / Math.max(1, reviewFrame.height)))
-    : 720
+  const reviewAspectNum = reviewFrame
+    ? (reviewFrame.width / Math.max(1, reviewFrame.height))
+    : 1.5
   const splitOrder = ['all', 'train', 'dev', 'test'].filter((k) => result?.metrics?.[k])
   const allPost = result?.metrics?.all?.post || {}
 
@@ -1584,9 +1640,9 @@ export default function StudioPage() {
       />
     </div>
   ) : (
-    <div className="grid items-start gap-3 sm:gap-4 xl:grid-cols-[minmax(0,1fr)_360px]">
-      <div className="min-w-0 space-y-3">
-        <section className="panel overflow-hidden">
+    <div className="space-y-3 sm:space-y-4">
+      <div className="grid items-stretch gap-3 sm:gap-4 xl:grid-cols-[minmax(0,1fr)_380px]">
+        <section className="panel flex min-w-0 flex-col overflow-hidden">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-3.5 py-2.5">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-[13px] font-semibold text-ink">对比验收</span>
@@ -1596,52 +1652,44 @@ export default function StudioPage() {
               </Badge>
               {reviewPack ? <Badge tone="good">已入库</Badge> : null}
             </div>
-            <div className="flex items-center gap-2 text-[11px] text-faint">
-              <span>{result.trained_at}</span>
-              {result.duration_ms ? <span>· {(result.duration_ms / 1000).toFixed(1)} s</span> : null}
-            </div>
+            {(result.frames?.length || reviewFrame) ? (
+              <div className="flex items-center gap-0.5 rounded-lg border border-line bg-bg/50 p-0.5">
+                {RESULT_VIEWS.map((m) => (
+                  <button
+                    key={m.key}
+                    type="button"
+                    onClick={() => setResultView(m.key)}
+                    className={cn(
+                      'rounded-md px-2 py-1 text-[11px] font-medium transition-colors',
+                      resultView === m.key ? 'bg-panel3 text-ink' : 'text-dim hover:text-ink',
+                    )}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+            ) : null}
           </div>
 
-          <div className="p-3 sm:p-4">
-            {result.frames?.length ? (
-              <>
-                <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {result.frames.map((f) => (
-                      <button
-                        key={f.key}
-                        type="button"
-                        onClick={() => setResultFrameKey(f.key)}
-                        className={cn(
-                          'rounded-md border px-2 py-1 text-[11px] font-medium transition-colors',
-                          reviewFrame?.key === f.key
-                            ? 'border-accent/50 bg-accent/12 text-accent'
-                            : 'border-line bg-bg/45 text-dim hover:text-ink',
-                        )}
-                      >
-                        {f.filename}
-                      </button>
-                    ))}
-                  </div>
-                  <div className="flex items-center gap-0.5 rounded-lg border border-line bg-bg/50 p-0.5">
-                    {RESULT_VIEWS.map((m) => (
-                      <button
-                        key={m.key}
-                        type="button"
-                        onClick={() => setResultView(m.key)}
-                        className={cn(
-                          'rounded-md px-2 py-1 text-[11px] font-medium transition-colors',
-                          resultView === m.key ? 'bg-panel3 text-ink' : 'text-dim hover:text-ink',
-                        )}
-                      >
-                        {m.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
+          <div className="flex flex-1 flex-col justify-center p-3 sm:p-4">
+            <input
+              ref={reviewFileRef}
+              type="file"
+              accept=".arw,.ARW,.jpg,.JPG,.jpeg,.JPEG,.png,.PNG,.webp,.WEBP"
+              className="hidden"
+              onChange={handleReviewFile}
+            />
+            {reviewCustomError ? (
+              <Notice tone="bad" className="mb-2.5">本地样张渲染失败：{reviewCustomError}</Notice>
+            ) : null}
 
-                <div className="relative flex justify-center overflow-hidden rounded-lg border border-line bg-black/75">
-                  <div className="relative w-full" style={{ maxWidth: `${reviewStageMaxWidth}px` }}>
+            {reviewFrame ? (
+              <>
+                <div className="relative flex flex-1 items-center justify-center overflow-hidden rounded-lg border border-line bg-black/75">
+                  <div
+                    className="relative w-full"
+                    style={{ maxWidth: `min(100%, max(320px, calc((100vh - 430px) * ${reviewAspectNum})))` }}
+                  >
                     {resultView === 'split' ? (
                       <SplitCompare
                         key={`${reviewFrame.key}-split`}
@@ -1678,268 +1726,467 @@ export default function StudioPage() {
                 </div>
 
                 <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-faint">
-                  <span>样张 {reviewFrame.filename}</span>
-                  <span>·</span>
-                  <span>ΔE00 均值 {fmtNum(reviewFrame.metrics?.de00_mean)} · P95 {fmtNum(reviewFrame.metrics?.de00_p95)}</span>
-                  <span>·</span>
-                  <span>机内模拟由最终 v2 条目经重放 + render.py 前向生成</span>
+                  {customReview ? (
+                    <>
+                      <span>本地样张 {reviewFrame.filename}</span>
+                      <span>·</span>
+                      <span>
+                        {reviewFrame.domain === 'arw'
+                          ? 'RAW 精确管线'
+                          : 'JPG / PNG 近似管线（inverse-ST，仅同机型 Standard JPEG 较准）'}
+                      </span>
+                      {reviewFrame.metrics?.de00_mean !== undefined ? (
+                        <>
+                          <span>·</span>
+                          <span>
+                            ΔE00 均值 {fmtNum(reviewFrame.metrics?.de00_mean)} · P95 {fmtNum(reviewFrame.metrics?.de00_p95)}
+                          </span>
+                        </>
+                      ) : null}
+                      <span>·</span>
+                      <span>仅本地查看，不修改训练结果与入库配方</span>
+                    </>
+                  ) : (
+                    <>
+                      <span>样张 {reviewFrame.filename}</span>
+                      <span>·</span>
+                      <span>ΔE00 均值 {fmtNum(reviewFrame.metrics?.de00_mean)} · P95 {fmtNum(reviewFrame.metrics?.de00_p95)}</span>
+                      <span>·</span>
+                      <span>机内模拟由最终 v2 条目经重放 + render.py 前向生成</span>
+                    </>
+                  )}
+                  <span className="ml-auto shrink-0 font-mono">
+                    {result.trained_at}
+                    {result.duration_ms ? ` · ${(result.duration_ms / 1000).toFixed(1)} s` : ''}
+                  </span>
                 </div>
               </>
             ) : (
-              <Notice tone="warn">本次结果未生成对比图（缺少可用的 RAW 预览缓存）。</Notice>
+              <Notice tone="warn">
+                本次结果未生成对比图（缺少可用的 RAW 预览缓存）；可点击下方「本地样张」选择本地 RAW / JPG 查看当前 Look 效果。
+              </Notice>
             )}
           </div>
+
+          <div className="border-t border-line bg-bg/25 px-3.5 py-2.5">
+            <div className="flex items-stretch gap-2 overflow-x-auto pb-0.5">
+              {(result.frames || []).map((f) => {
+                const thumb = f.urls?.fitted || f.urls?.target || f.urls?.before
+                const active = reviewFrame?.key === f.key
+                return (
+                  <button
+                    key={f.key}
+                    type="button"
+                    onClick={() => setResultFrameKey(f.key)}
+                    title={f.filename}
+                    className={cn(
+                      'w-[92px] shrink-0 overflow-hidden rounded-lg border bg-bg/45 p-1 text-left transition-colors',
+                      active ? 'border-accent/60 bg-accent/10' : 'border-line hover:border-line2',
+                    )}
+                  >
+                    <div className="h-[52px] w-full overflow-hidden rounded-md bg-black/60">
+                      {thumb ? (
+                        <img src={thumb} alt="" draggable={false} className="h-full w-full object-cover" />
+                      ) : (
+                        <span className="flex h-full items-center justify-center text-[10px] text-faint">无预览</span>
+                      )}
+                    </div>
+                    <div className={cn('mt-1 truncate px-0.5 text-[10.5px]', active ? 'text-accent' : 'text-dim')}>
+                      {f.filename}
+                    </div>
+                  </button>
+                )
+              })}
+              {reviewCustom ? (
+                <button
+                  type="button"
+                  onClick={() => setResultFrameKey(CUSTOM_REVIEW_KEY)}
+                  title={`本地 · ${reviewCustom.filename}`}
+                  className={cn(
+                    'w-[92px] shrink-0 overflow-hidden rounded-lg border bg-bg/45 p-1 text-left transition-colors',
+                    reviewFrame?.key === CUSTOM_REVIEW_KEY
+                      ? 'border-accent/60 bg-accent/10'
+                      : 'border-line hover:border-line2',
+                  )}
+                >
+                  <div className="h-[52px] w-full overflow-hidden rounded-md bg-black/60">
+                    <img
+                      src={reviewCustom.urls?.fitted || reviewCustom.urls?.target || reviewCustom.urls?.before}
+                      alt=""
+                      draggable={false}
+                      className="h-full w-full object-cover"
+                    />
+                  </div>
+                  <div className={cn(
+                    'mt-1 truncate px-0.5 text-[10.5px]',
+                    reviewFrame?.key === CUSTOM_REVIEW_KEY ? 'text-accent' : 'text-dim',
+                  )}>
+                    本地 · {reviewCustom.filename}
+                  </div>
+                </button>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => reviewFileRef.current?.click()}
+                disabled={reviewCustomLoading}
+                title="选择本地 RAW 或 JPG / PNG / WebP，查看当前 Look 效果（不会修改训练结果）"
+                className="flex min-h-[78px] w-[92px] shrink-0 flex-col items-center justify-center gap-1 rounded-lg border border-dashed border-line2 bg-bg/30 px-1 text-[10.5px] text-dim transition-colors hover:border-accent/50 hover:text-ink disabled:opacity-60"
+              >
+                {reviewCustomLoading ? <Spinner className="h-3.5 w-3.5" /> : <IconUpload className="h-3.5 w-3.5" />}
+                <span className="leading-tight">{reviewCustomLoading ? '渲染中…' : '本地样张'}</span>
+              </button>
+            </div>
+          </div>
         </section>
 
-        <section className="panel p-4">
-          <div className="mb-3 flex items-center justify-between gap-2">
-            <span className="text-[13px] font-semibold text-ink">拟合指标</span>
-            <span className="text-[11px] text-faint">ΔE00 为主指标，按整帧划分 train / dev / test</span>
+        <div className="min-w-0 space-y-3">
+        <section className="panel min-w-0 p-4">
+          <div className="mb-3 space-y-2">
+            <span className="block text-[13px] font-semibold text-ink">画面分析</span>
+            <div className="flex flex-wrap items-center gap-0.5 rounded-lg border border-line bg-bg/50 p-0.5">
+              {[
+                ['gamma', 'Gamma 曲线'],
+                ['rgb', 'RGB 曲线'],
+                ['histogram', '直方图'],
+                ['color', '色彩分布'],
+                ['matrix', '矩阵分布'],
+              ].map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setAnalysisTab(key)}
+                  className={cn(
+                    'rounded-md px-2 py-1 text-[11px] font-medium transition-colors',
+                    analysisTab === key ? 'bg-panel3 text-ink' : 'text-dim hover:text-ink',
+                  )}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
           </div>
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[620px] border-collapse text-[11.5px]">
-              <thead>
-                <tr className="border-b border-line text-left text-faint">
-                  <th className="py-1.5 pr-2 font-medium">数据集</th>
-                  <th className="py-1.5 pr-2 font-medium">像素</th>
-                  <th className="py-1.5 pr-2 font-medium">拟合前 ΔE00</th>
-                  <th className="py-1.5 pr-2 font-medium">ΔE00 均值</th>
-                  <th className="py-1.5 pr-2 font-medium">P95</th>
-                  <th className="py-1.5 pr-2 font-medium">最大</th>
-                  <th className="py-1.5 pr-2 font-medium">ΔE76</th>
-                  <th className="py-1.5 font-medium">网格门禁</th>
-                </tr>
-              </thead>
-              <tbody>
-                {splitOrder.map((key) => {
-                  const block = result.metrics[key] || {}
-                  const post = block.post || {}
-                  const pre = block.pre || {}
-                  return (
-                    <tr key={key} className="border-b border-line/60">
-                      <td className="py-1.5 pr-2 font-medium text-ink">{SPLIT_LABELS[key] || key}</td>
-                      <td className="py-1.5 pr-2 font-mono text-dim">{post.pixels ?? '—'}</td>
-                      <td className="py-1.5 pr-2 font-mono text-faint">{fmtNum(pre.de00_mean)}</td>
-                      <td className="py-1.5 pr-2 font-mono font-semibold text-accent">{fmtNum(post.de00_mean)}</td>
-                      <td className="py-1.5 pr-2 font-mono text-dim">{fmtNum(post.de00_p95)}</td>
-                      <td className="py-1.5 pr-2 font-mono text-dim">{fmtNum(post.de00_max)}</td>
-                      <td className="py-1.5 pr-2 font-mono text-dim">{fmtNum(post.de76_mean)}</td>
-                      <td className="py-1.5">
-                        {block.qualify?.passed
-                          ? <Badge tone="good">通过</Badge>
-                          : block.qualify ? <Badge tone="warn">未通过</Badge> : '—'}
-                      </td>
-                    </tr>
-                  )
-                })}
-              </tbody>
-            </table>
-          </div>
-          <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
-            {[
-              ['中性暗部 ΔE00', allPost.neutral_dark?.de00_mean],
-              ['肤色 ΔE00', allPost.skin?.de00_mean],
-              ['高光裁切（拟合）', allPost.highlight_clip?.pred !== undefined ? `${(allPost.highlight_clip.pred * 100).toFixed(2)}%` : undefined],
-              ['高光裁切（目标）', allPost.highlight_clip?.target !== undefined ? `${(allPost.highlight_clip.target * 100).toFixed(2)}%` : undefined],
-            ].map(([label, value]) => (
-              <div key={label} className="rounded-lg border border-line bg-bg/45 px-3 py-2">
-                <div className="text-[10.5px] text-faint">{label}</div>
-                <div className="mt-1 font-mono text-[12.5px] font-medium text-ink">
-                  {typeof value === 'number' ? fmtNum(value, 3) : (value ?? '—')}
-                </div>
-              </div>
-            ))}
-          </div>
-        </section>
-      </div>
 
-      <div className="min-w-0 space-y-3">
-        <section className="panel p-4">
-          <CurveChart
-            curve={reviewTargetCurve}
-            compareCurve={reviewModelCurve}
-            title="目标响应与拟合模型响应"
-            subtitle="Standard 渲染参考 0→1 · 96 点"
-            primaryLabel="实际目标（含预调）"
-            compareLabel="拟合模型（含 coef8/网格）"
-            xLabel="输入参考：Standard 渲染 0 → 1"
-            emptyText="暂无曲线数据"
-          />
-          <div className="mt-3 space-y-3 border-t border-line pt-3">
-            <div>
-              <div className="mb-1.5 text-[11.5px] font-medium text-dim">3×3 矩阵（÷1024）</div>
-              <div className="grid grid-cols-3 gap-1">
-                {(reviewParams.matrix || []).map((v, i) => (
-                  <span key={i} className="rounded border border-line bg-bg/45 px-1.5 py-1 text-center font-mono text-[11px] text-ink">
-                    {fmtNum(v / 1024, 3)}
-                  </span>
-                ))}
-              </div>
-            </div>
-            <div>
-              <div className="mb-1.5 text-[11.5px] font-medium text-dim">coef8 色度系数</div>
-              <div className="flex flex-wrap gap-1">
-                {(reviewParams.coef8 || []).map((v, i) => (
-                  <span key={i} className="rounded border border-line bg-bg/45 px-1.5 py-0.5 font-mono text-[10.5px] text-dim">
-                    {v}
-                  </span>
-                ))}
-              </div>
-            </div>
-            <div className="grid grid-cols-2 gap-2 text-[11.5px]">
-              <div className="rounded border border-line bg-bg/45 px-2.5 py-1.5">
-                <div className="text-[10.5px] text-faint">405 网格</div>
-                <div className="mt-0.5 font-mono text-ink">
-                  {reviewGridStats ? `${reviewGridStats.nonzero} 非零` : '—'}
-                </div>
-              </div>
-              <div className="rounded border border-line bg-bg/45 px-2.5 py-1.5">
-                <div className="text-[10.5px] text-faint">网格范围 / RMS</div>
-                <div className="mt-0.5 font-mono text-ink">
-                  {reviewGridStats ? `${reviewGridStats.min}..${reviewGridStats.max} / ${reviewGridStats.rms}` : '—'}
-                </div>
-              </div>
-            </div>
-            {reviewFit ? (
-              <div className="space-y-1 text-[11px] leading-relaxed text-faint">
+          {analysisTab === 'gamma' ? (
+            <CurveChart
+              curve={reviewTargetCurve}
+              compareCurve={reviewModelCurve}
+              title="目标响应与拟合模型响应"
+              subtitle="Standard 渲染参考 0→1 · 96 点"
+              primaryLabel="实际目标（含预调）"
+              compareLabel="拟合模型（含 coef8/网格）"
+              xLabel="输入参考：Standard 渲染 0 → 1"
+              emptyText="暂无曲线数据"
+              height={168}
+            />
+          ) : analysisTab === 'histogram' ? (
+            reviewFrame ? (
+              <ImageHistogramPanel
+                sources={[
+                  { key: 'target', label: '目标参考', url: reviewFrame.urls?.target },
+                  { key: 'fitted', label: '机内模拟', url: reviewFrame.urls?.fitted },
+                  { key: 'before', label: '原图', url: reviewFrame.urls?.before },
+                ]}
+              />
+            ) : (
+              <div className="py-10 text-center text-[11.5px] text-faint">当前没有可用的对比样张</div>
+            )
+          ) : analysisTab === 'rgb' ? (
+            <RgbResponseCurves target={reviewRecipe.target_rgb} model={reviewRecipe.model_rgb} />
+          ) : analysisTab === 'color' ? (
+            reviewFrame ? (
+              <ColorDistributionChart
+                targetUrl={reviewFrame.urls?.target}
+                fittedUrl={reviewFrame.urls?.fitted}
+              />
+            ) : (
+              <div className="py-10 text-center text-[11.5px] text-faint">当前没有可用的对比样张</div>
+            )
+          ) : (
+            <div className="space-y-3">
+              <MatrixHeatmap matrix={reviewParams.matrix} />
+              <div className="space-y-3 border-t border-line pt-3">
                 <div>
-                  {reviewFit.best_lam !== undefined ? `平滑 λ=${reviewFit.best_lam} · 方案 ${reviewFit.chosen} · ` : ''}
-                  {reviewFit.synthetic_de00_mean !== undefined
-                    ? `合成格点 ΔE00 均值 ${fmtNum(reviewFit.synthetic_de00_mean)}`
-                    : ''}
+                  <div className="mb-1.5 text-[11.5px] font-medium text-dim">coef8 色度系数</div>
+                  <div className="flex flex-wrap gap-1">
+                    {(reviewParams.coef8 || []).map((v, i) => (
+                      <span key={i} className="rounded border border-line bg-bg/45 px-1.5 py-0.5 font-mono text-[10.5px] text-dim">
+                        {v}
+                      </span>
+                    ))}
+                  </div>
                 </div>
-                {reviewFit.v17 ? (
-                  <div>
-                    v17 精修：{reviewFit.v17.fit_matrix ? 'matrix' : ''}
-                    {reviewFit.v17.fit_gamma ? `${reviewFit.v17.fit_matrix ? ' + ' : ''}gamma` : ''}
-                    {' '}联合 polish（{reviewFit.v17.polish_rounds} 轮 · prior={reviewFit.v17.coef_prior}）
-                    {reviewFit.v17.polish?.[0]
-                      ? ` · matrix Δ${reviewFit.v17.polish[0].matrix_delta} · gamma Δ${reviewFit.v17.polish[0].gamma_max_abs}`
-                      : ''}
+                <div className="grid grid-cols-2 gap-2 text-[11.5px]">
+                  <div className="rounded border border-line bg-bg/45 px-2.5 py-1.5">
+                    <div className="text-[10.5px] text-faint">405 网格</div>
+                    <div className="mt-0.5 font-mono text-ink">
+                      {reviewGridStats ? `${reviewGridStats.nonzero} 非零` : '—'}
+                    </div>
+                  </div>
+                  <div className="rounded border border-line bg-bg/45 px-2.5 py-1.5">
+                    <div className="text-[10.5px] text-faint">网格范围 / RMS</div>
+                    <div className="mt-0.5 font-mono text-ink">
+                      {reviewGridStats ? `${reviewGridStats.min}..${reviewGridStats.max} / ${reviewGridStats.rms}` : '—'}
+                    </div>
+                  </div>
+                </div>
+                {reviewFit ? (
+                  <div className="space-y-1 text-[11px] leading-relaxed text-faint">
+                    <div>
+                      {reviewFit.best_lam !== undefined ? `平滑 λ=${reviewFit.best_lam} · 方案 ${reviewFit.chosen} · ` : ''}
+                      {reviewFit.synthetic_de00_mean !== undefined
+                        ? `合成格点 ΔE00 均值 ${fmtNum(reviewFit.synthetic_de00_mean)}`
+                        : ''}
+                    </div>
+                    {reviewFit.v17 ? (
+                      <div>
+                        v17 精修：{reviewFit.v17.fit_matrix ? 'matrix' : ''}
+                        {reviewFit.v17.fit_gamma ? `${reviewFit.v17.fit_matrix ? ' + ' : ''}gamma` : ''}
+                        {' '}联合 polish（{reviewFit.v17.polish_rounds} 轮 · prior={reviewFit.v17.coef_prior}）
+                        {reviewFit.v17.polish?.[0]
+                          ? ` · matrix Δ${reviewFit.v17.polish[0].matrix_delta} · gamma Δ${reviewFit.v17.polish[0].gamma_max_abs}`
+                          : ''}
+                      </div>
+                    ) : null}
                   </div>
                 ) : null}
               </div>
-            ) : null}
-          </div>
-        </section>
-
-        <section className="panel space-y-3 p-4">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[13px] font-semibold text-ink">验收与入库</span>
-            <Badge tone={reviewApproved ? 'good' : 'warn'}>{reviewApproved ? '已入库' : '待验收'}</Badge>
-          </div>
-          <div className="space-y-1 text-[11.5px] text-dim">
-            <div className="truncate">{reviewMeta.look_name || '未命名'} · <span className="font-mono text-faint">{reviewMeta.look_id}</span></div>
-            <div className="text-faint">
-              重放：v{result.replay?.version ?? 2} 条目 {result.replay?.entry_size ?? 2204} B · 包 {result.replay?.entry_bytes ?? 0} B
-              {' '}· {result.replay?.passed ? '字段与指标一致' : '存在不一致'}
             </div>
-          </div>
-
-          {reviewApproved && reviewPack ? (
-            <>
-              <Notice tone="good">
-                已入库：包「{reviewPack.name}」#{reviewPack.id}（{reviewPack.look_count} 个 Look，{fmtSize(reviewPack.size)}）
-              </Notice>
-              <div className="grid gap-2">
-                <a className="btn justify-center" href={`/api/library/packs/${reviewPack.id}/download`} download>
-                  <IconDownload className="h-3.5 w-3.5" />
-                  下载 v2 包（当前相机生态）
-                </a>
-                <a className="btn justify-center" href={`/api/library/packs/${reviewPack.id}/download?format=v1`} download>
-                  <IconDownload className="h-3.5 w-3.5" />
-                  下载 v1 兼容包（社区 / 旧插件）
-                </a>
-                <a className="btn-primary justify-center" href="/library">
-                  前往素材库查看
-                </a>
-              </div>
-            </>
-          ) : (
-            <>
-              <label className="block space-y-1">
-                <span className="flex items-center justify-between text-[11.5px]">
-                  <span className="text-dim">入库包名</span>
-                  <span className="font-mono text-[10.5px] text-faint">{packName.length} / 56</span>
-                </span>
-                <input
-                  className="field py-1.5 font-mono text-[12px]"
-                  value={packName}
-                  maxLength={56}
-                  spellCheck={false}
-                  placeholder="例如 studio_warm"
-                  onChange={(e) => setPackName(e.target.value)}
-                />
-                <span className="block text-[10.5px] leading-relaxed text-faint">
-                  1–56 位，仅字母数字与点、下划线、连字符；入库生成单 Look ZVLOOK01 v2 包。
-                </span>
-              </label>
-              {approveWarnings.length ? (
-                <div className="space-y-1.5">
-                  {approveWarnings.map((w) => (
-                    <Notice key={`${w.key}-${w.severity}`} tone={w.severity === 'error' ? 'bad' : 'warn'}>
-                      <span className="font-medium">{w.severity === 'error' ? '阻断' : '提示'} · {w.label}</span>
-                      {w.detail ? <span className="block text-[11px] opacity-90">{w.detail}</span> : null}
-                    </Notice>
-                  ))}
-                </div>
-              ) : (
-                <Notice tone="good">质量检查通过：重放、网格、ΔE00 均在阈值内。</Notice>
-              )}
-              {result.quality?.stats ? (
-                <div className="flex flex-wrap gap-x-3 gap-y-1 text-[10.5px] text-faint">
-                  <span>网格顶轨 {result.quality.stats.grid_rails ?? 0}/{result.quality.stats.grid_total ?? 405}（{result.quality.stats.grid_rail_pct ?? 0}%）</span>
-                  {result.quality.stats.de00_mean !== undefined && result.quality.stats.de00_mean !== null ? (
-                    <span>ΔE00 均值 {Number(result.quality.stats.de00_mean).toFixed(2)}</span>
-                  ) : null}
-                  {result.quality.stats.de00_p95 !== undefined && result.quality.stats.de00_p95 !== null ? (
-                    <span>P95 {Number(result.quality.stats.de00_p95).toFixed(2)}</span>
-                  ) : null}
-                </div>
-              ) : null}
-              <div className="grid gap-2">
-                <a className="btn justify-center" href={result.urls?.export_v2} download>
-                  <IconDownload className="h-3.5 w-3.5" />
-                  导出 v2 包（默认）
-                </a>
-                <a className="btn justify-center" href={result.urls?.export_v1} download>
-                  <IconDownload className="h-3.5 w-3.5" />
-                  导出 v1 兼容包
-                </a>
-                <span className="text-[10.5px] leading-relaxed text-faint">
-                  v2 含 coef24 动态色度，为当前相机生态默认；v1 为 2156 B/条兼容格式（社区旧版壳/工具），导出会丢弃 coef24。
-                </span>
-                <button
-                  type="button"
-                  className="btn-primary justify-center"
-                  disabled={approving}
-                  onClick={handleApprove}
-                >
-                  {approving ? <Spinner className="h-3.5 w-3.5" /> : <IconCircleCheck className="h-3.5 w-3.5" />}
-                  {approving ? '正在入库…' : '满意，入库'}
-                </button>
-              </div>
-            </>
           )}
 
-          <div className="flex flex-wrap items-center gap-2 border-t border-line pt-3">
-            <button type="button" className="btn px-2.5 py-1.5 text-[12px]" onClick={() => setStep(2)}>
-              返回调整
-            </button>
-            <button type="button" className="btn px-2.5 py-1.5 text-[12px]" onClick={() => setStep(3)}>
-              重新训练
-            </button>
-            <button
-              type="button"
-              className="btn-ghost ml-auto px-2 py-1.5 text-[12px] text-faint hover:text-bad"
-              onClick={() => draft && askDeleteDraft(draft)}
-            >
-              <IconTrash className="h-3.5 w-3.5" />
-              放弃并删除
-            </button>
+          {customReview && ['histogram', 'color'].includes(analysisTab) ? (
+            <div className="mt-2 text-[10.5px] leading-relaxed text-faint">
+              注：{analysisTab === 'histogram' ? '直方图' : '色彩分布'}来自当前本地样张
+              {customReview.domain === 'arw' ? '（RAW 管线）' : '（JPG/PNG 为 inverse-ST 近似）'}。
+            </div>
+          ) : null}
+        </section>
+
+        <section className="panel min-w-0 p-4">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[13px] font-semibold text-ink">拟合指标</span>
+            <span className="text-[11px] text-faint">ΔE00 为主指标，按整帧划分 train / dev / test</span>
+          </div>
+          <div className="space-y-3">
+            <div className="grid grid-cols-2 gap-2">
+              {[
+                ['中性暗部 ΔE00', allPost.neutral_dark?.de00_mean],
+                ['肤色 ΔE00', allPost.skin?.de00_mean],
+                ['高光裁切（拟合）', allPost.highlight_clip?.pred !== undefined ? `${(allPost.highlight_clip.pred * 100).toFixed(2)}%` : undefined],
+                ['高光裁切（目标）', allPost.highlight_clip?.target !== undefined ? `${(allPost.highlight_clip.target * 100).toFixed(2)}%` : undefined],
+              ].map(([label, value]) => (
+                <div key={label} className="rounded-lg border border-line bg-bg/45 px-2.5 py-2">
+                  <div className="text-[10.5px] text-faint">{label}</div>
+                  <div className="mt-1 font-mono text-[12.5px] font-medium text-ink">
+                    {typeof value === 'number' ? fmtNum(value, 3) : (value ?? '—')}
+                  </div>
+                </div>
+              ))}
+            </div>
+            <div className="space-y-2">
+              {splitOrder.map((key) => {
+                const block = result.metrics[key] || {}
+                const post = block.post || {}
+                const pre = block.pre || {}
+                return (
+                  <div key={key} className="rounded-lg border border-line bg-bg/45 px-3 py-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11.5px] font-medium text-ink">{SPLIT_LABELS[key] || key}</span>
+                      {block.qualify?.passed
+                        ? <Badge tone="good">网格门禁通过</Badge>
+                        : block.qualify ? <Badge tone="warn">网格门禁未通过</Badge> : null}
+                    </div>
+                    <div className="mt-1.5 flex flex-wrap items-baseline gap-x-3 gap-y-1 font-mono text-[11px]">
+                      <span className="text-ink">
+                        <span className="text-faint">ΔE00 </span>
+                        <span className="font-semibold text-accent">{fmtNum(post.de00_mean)}</span>
+                        <span className="text-faint">（拟合前 {fmtNum(pre.de00_mean)}）</span>
+                      </span>
+                      <span className="text-dim">P95 {fmtNum(post.de00_p95)}</span>
+                      <span className="text-dim">最大 {fmtNum(post.de00_max)}</span>
+                      <span className="text-dim">ΔE76 {fmtNum(post.de76_mean)}</span>
+                      <span className="text-faint">像素 {post.pixels ?? '—'}</span>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
           </div>
         </section>
+        </div>
       </div>
+
+      <section className="panel sticky bottom-3 z-20 flex flex-wrap items-center gap-2 bg-panel/95 px-3.5 py-2.5 shadow-lg shadow-black/20 backdrop-blur">
+        <button type="button" className="btn px-2.5 py-1.5 text-[12px]" onClick={() => setStep(2)}>
+          <IconChevronLeft className="h-3.5 w-3.5" />
+          返回调整
+        </button>
+        <button type="button" className="btn px-2.5 py-1.5 text-[12px]" onClick={() => setStep(3)}>
+          <IconRefresh className="h-3.5 w-3.5" />
+          重新训练
+        </button>
+        <span className="hidden text-[11.5px] text-faint lg:inline">
+          不满意可返回调整或重新训练；确认满意后填写 Look 信息并写入素材库
+        </span>
+        <button
+          type="button"
+          className="btn-primary ml-auto px-3 py-1.5 text-[12px]"
+          onClick={() => setStep(5)}
+        >
+          {reviewApproved ? '查看入库与导出 →' : '下一步：填写 Look 信息并入库 →'}
+        </button>
+      </section>
+    </div>
+  )
+
+  // ======================= 第 5 步：填写 Look 信息与入库 =======================
+  const step5View = resultLoading ? (
+    <div className="panel flex items-center justify-center gap-2 py-20 text-[13px] text-dim">
+      <Spinner className="h-4 w-4 text-accent" />
+      正在读取训练结果…
+    </div>
+  ) : !result ? (
+    <div className="panel">
+      <EmptyState
+        icon={IconWand}
+        title="尚无训练结果"
+        desc="请先完成快速拟合，再进行入库。"
+        action={<button type="button" className="btn-primary" onClick={() => setStep(3)}>前往训练拟合</button>}
+      />
+    </div>
+  ) : (
+    <div className="mx-auto w-full max-w-[760px]">
+      <section className="panel p-4 sm:p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[14px] font-semibold text-ink">入库 Look</span>
+          <Badge tone={reviewApproved ? 'good' : 'warn'}>{reviewApproved ? '已入库' : '待入库'}</Badge>
+        </div>
+
+        <div className="mt-4 space-y-3">
+          <label className="block space-y-1">
+            <span className="flex items-center justify-between gap-2 text-[11.5px]">
+              <span className="text-dim">机内显示名</span>
+              <span className={cn('font-mono text-[10.5px]', utf8Bytes(draft.meta?.look_name) > 63 ? 'text-bad' : 'text-faint')}>
+                {utf8Bytes(draft.meta?.look_name)} / 63 B
+              </span>
+            </span>
+            <input
+              className={cn('field py-1.5', metaErrors.look_name && 'border-bad/60')}
+              value={draft.meta?.look_name ?? ''}
+              maxLength={80}
+              spellCheck={false}
+              disabled={reviewApproved}
+              onChange={(e) => handleMetaChange('look_name', e.target.value)}
+            />
+            {metaErrors.look_name ? <span className="block text-[11px] text-bad">{metaErrors.look_name}</span> : null}
+          </label>
+          <label className="block space-y-1">
+            <span className="flex items-center justify-between gap-2 text-[11.5px]">
+              <span className="text-dim">唯一 ID</span>
+              <span className={cn('font-mono text-[10.5px]', utf8Bytes(draft.meta?.look_id) > 31 ? 'text-bad' : 'text-faint')}>
+                {utf8Bytes(draft.meta?.look_id)} / 31 B
+              </span>
+            </span>
+            <input
+              className={cn('field py-1.5 font-mono text-[12px]', metaErrors.look_id && 'border-bad/60')}
+              value={draft.meta?.look_id ?? ''}
+              maxLength={40}
+              spellCheck={false}
+              disabled={reviewApproved}
+              onChange={(e) => handleMetaChange('look_id', e.target.value)}
+            />
+            {metaErrors.look_id ? <span className="block text-[11px] text-bad">{metaErrors.look_id}</span> : null}
+          </label>
+          <div className="grid grid-cols-[minmax(0,1fr)_96px] gap-2">
+            <label className="block space-y-1">
+              <span className="flex items-center justify-between gap-2 text-[11.5px]">
+                <span className="text-dim">短码</span>
+                <span className={cn('font-mono text-[10.5px]', utf8Bytes(draft.meta?.short_code) > 16 ? 'text-bad' : 'text-faint')}>
+                  {utf8Bytes(draft.meta?.short_code)} / 16 B
+                </span>
+              </span>
+              <input
+                className={cn('field py-1.5 font-mono text-[12px]', metaErrors.short_code && 'border-bad/60')}
+                value={draft.meta?.short_code ?? ''}
+                maxLength={20}
+                spellCheck={false}
+                disabled={reviewApproved}
+                onChange={(e) => handleMetaChange('short_code', e.target.value)}
+              />
+            </label>
+            <label className="block space-y-1">
+              <span className="text-[11.5px] text-dim">修订号</span>
+              <input
+                type="number"
+                min={1}
+                max={4294967295}
+                className={cn('field py-1.5 font-mono text-[12px]', metaErrors.revision && 'border-bad/60')}
+                value={draft.meta?.revision ?? 1}
+                disabled={reviewApproved}
+                onChange={(e) => handleMetaChange('revision', e.target.value === '' ? '' : Number(e.target.value))}
+              />
+            </label>
+          </div>
+          {metaErrors.short_code ? <span className="block text-[11px] text-bad">{metaErrors.short_code}</span> : null}
+          {metaErrors.revision ? <span className="block text-[11px] text-bad">{metaErrors.revision}</span> : null}
+        </div>
+
+        {reviewApproved && reviewPack ? (
+          <div className="mt-4 space-y-3 border-t border-line pt-4">
+            <Notice tone="good">
+              已入库：Look「{draft.meta?.look_name || reviewMeta.look_name || '未命名'}」#{reviewPack.id}
+            </Notice>
+            <div className="flex flex-wrap gap-2">
+              <a className="btn" href={`/api/library/packs/${reviewPack.id}/download`} download>
+                <IconDownload className="h-3.5 w-3.5" />
+                下载 v2 机内包
+              </a>
+              <a className="btn" href={`/api/library/packs/${reviewPack.id}/download?format=v1`} download>
+                <IconDownload className="h-3.5 w-3.5" />
+                下载 v1 兼容包
+              </a>
+              <a className="btn-primary" href="/library">
+                前往素材库
+              </a>
+            </div>
+          </div>
+        ) : (
+          <div className="mt-4 space-y-3 border-t border-line pt-4">
+            {approveWarnings.map((w) => (
+              <Notice key={`${w.key}-${w.severity}`} tone={w.severity === 'error' ? 'bad' : 'warn'}>
+                <span className="font-medium">{w.severity === 'error' ? '阻断' : '提示'} · {w.label}</span>
+                {w.detail ? <span className="block text-[11px] opacity-90">{w.detail}</span> : null}
+              </Notice>
+            ))}
+            {Object.keys(metaErrors).length ? (
+              <Notice tone="bad">请先修正 Look 信息。</Notice>
+            ) : null}
+            <button
+              type="button"
+              className="btn-primary w-full justify-center py-2"
+              disabled={approving || Object.keys(metaErrors).length > 0}
+              onClick={handleApprove}
+            >
+              {approving ? <Spinner className="h-3.5 w-3.5" /> : <IconCircleCheck className="h-3.5 w-3.5" />}
+              {approving ? '正在入库…' : '确认入库'}
+            </button>
+          </div>
+        )}
+
+        <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-line pt-3">
+          <button type="button" className="btn px-2.5 py-1.5 text-[12px]" onClick={() => setStep(4)}>
+            <IconChevronLeft className="h-3.5 w-3.5" />
+            返回对比验收
+          </button>
+          <button
+            type="button"
+            className="btn-ghost ml-auto px-2 py-1.5 text-[12px] text-faint hover:text-bad"
+            onClick={() => draft && askDeleteDraft(draft)}
+          >
+            <IconTrash className="h-3.5 w-3.5" />
+            放弃并删除
+          </button>
+        </div>
+      </section>
     </div>
   )
 
@@ -1960,38 +2207,49 @@ export default function StudioPage() {
           className="hidden"
           onChange={handleFrameFiles}
         />
-        <div className="mb-2 flex flex-wrap items-center gap-2">
-          <button type="button" className="btn-ghost -ml-2" onClick={backToList}>
-            <IconChevronLeft className="h-4 w-4" />
+        <div className="mb-2 flex flex-wrap items-center gap-1.5">
+          {onOpenNav ? (
+            <button
+              type="button"
+              onClick={onOpenNav}
+              aria-label="打开导航菜单"
+              className="btn-ghost -ml-1 p-1.5 lg:hidden"
+            >
+              <IconMenu className="h-4 w-4" />
+            </button>
+          ) : null}
+          <button type="button" className="btn-ghost -ml-1 shrink-0 px-1.5 py-1 text-[11.5px]" onClick={backToList}>
+            <IconChevronLeft className="h-3.5 w-3.5" />
             草稿列表
           </button>
           {draft ? (
             <>
-              <span className="truncate font-mono text-[12.5px] font-medium text-ink" title={draft.source.filename}>
-                {draft.source.filename}
+              <span className="min-w-0 truncate text-[12.5px] font-semibold text-ink" title={draft.source.filename}>
+                {draft.meta?.look_name || draft.source.filename}
               </span>
               <Badge tone="info">{FORMAT_LABELS[draft.source.format] || draft.source.format}</Badge>
               <Badge tone="good">校验通过</Badge>
               <Badge tone={statusInfo.tone}>{statusInfo.label}</Badge>
             </>
           ) : null}
-          <div className="ml-auto flex items-center gap-2">
+          <div className="ml-auto flex shrink-0 items-center gap-1.5">
             {saveState === 'saving' ? (
-              <span className="inline-flex items-center gap-1.5 text-[11.5px] text-dim">
-                <Spinner className="h-3.5 w-3.5" />
-                保存中…
+              <span className="inline-flex items-center gap-1 text-[10.5px] text-dim">
+                <Spinner className="h-3 w-3" />
+                保存中
               </span>
             ) : saveState === 'saved' ? (
-              <span className="text-[11.5px] text-good">已保存</span>
+              <span className="text-[10.5px] text-good">已保存</span>
             ) : saveState === 'error' ? (
-              <button type="button" className="text-[11.5px] text-bad hover:underline" onClick={flushSave}>
-                保存失败，点击重试
+              <button type="button" className="inline-flex items-center gap-1 text-[10.5px] text-bad hover:underline" onClick={flushSave}>
+                <IconAlert className="h-3 w-3" />
+                保存失败
               </button>
             ) : null}
             {draft ? (
               <button
                 type="button"
-                className="btn px-2.5 py-1.5 text-[12px]"
+                className="btn px-2 py-1 text-[11px]"
                 title="复制源文件与预调，生成新草稿（清空训练结果）"
                 onClick={async () => {
                   if (pendingRef.current) await flushSave()
@@ -1999,13 +2257,13 @@ export default function StudioPage() {
                   if (copy?.id) openDraft(copy.id)
                 }}
               >
-                <IconCopy className="h-3.5 w-3.5" />
+                <IconCopy className="h-3 w-3" />
                 复制草稿
               </button>
             ) : null}
             {draft ? (
-              <button type="button" className="btn-danger px-2.5 py-1.5 text-[12px]" onClick={() => askDeleteDraft(draft)}>
-                <IconTrash className="h-3.5 w-3.5" />
+              <button type="button" className="btn-danger px-2 py-1 text-[11px]" title="删除草稿" onClick={() => askDeleteDraft(draft)}>
+                <IconTrash className="h-3 w-3" />
                 删除
               </button>
             ) : null}
@@ -2026,7 +2284,7 @@ export default function StudioPage() {
           />
         ) : (
           <>
-            <div className="mb-3">
+            <div className="mb-3 shrink-0">
               <StudioSteps step={step} maxStep={maxStep} onJump={(n) => setStep(n)} />
             </div>
 
@@ -2449,8 +2707,10 @@ export default function StudioPage() {
               </div>
             ) : step === 3 ? (
               step3View
-            ) : (
+            ) : step === 4 ? (
               step4View
+            ) : (
+              step5View
             )}
           </>
         )}

@@ -379,6 +379,11 @@ class Handler(BaseHTTPRequestHandler):
                 png = self._studio_call(lambda: service.result_file(segs[0], subpath))
                 return self._send(200, png, "image/png",
                                   {"Cache-Control": "private, max-age=3600, immutable"})
+            if len(segs) == 3 and segs[1] == "review-image":
+                service = self._studio()
+                png = self._studio_call(lambda: service.review_image_file(segs[0], segs[2]))
+                return self._send(200, png, "image/png",
+                                  {"Cache-Control": "private, max-age=3600, immutable"})
             if len(segs) == 2 and segs[1] == "export":
                 fmt = parse_qs(parts.query).get("format", ["v2"])[0]
                 service = self._studio()
@@ -460,6 +465,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True, **result})
         if path.startswith("/api/studio/drafts/"):
             segs = [s for s in path[len("/api/studio/drafts/"):].split("/") if s]
+            if len(segs) == 2 and segs[1] == "review-image":
+                qs = parse_qs(parts.query)
+                filename = qs.get("filename", [""])[0]
+                is_arw = filename.lower().endswith(".arw")
+                data = self._read_body(MAX_ARW_BYTES if is_arw else MAX_IMAGE_BYTES)
+                service = self._studio()
+                result = self._studio_call(
+                    lambda: service.render_review_image(segs[0], filename, data))
+                return self._json(200, {"ok": True, **result})
             if len(segs) == 2 and segs[1] in ("preview", "train", "approve", "look-preview"):
                 body = self._read_body(MAX_JSON_BYTES)
                 try:
