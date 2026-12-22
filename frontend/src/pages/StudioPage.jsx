@@ -302,6 +302,8 @@ function StudioSteps({ step, maxStep, onJump }) {
   )
 }
 
+const PRECISE_TRAINING_ENABLED = false
+
 export default function StudioPage() {
   const toast = useToast()
   const confirm = useConfirm()
@@ -332,7 +334,7 @@ export default function StudioPage() {
   const [previewNonce, setPreviewNonce] = useState(0)
 
   // 训练拟合 / 对比验收 / 入库状态
-  const [trainMode, setTrainMode] = useState('precise')
+  const [trainMode, setTrainMode] = useState(PRECISE_TRAINING_ENABLED ? 'precise' : 'quick')
   const [advanced, setAdvanced] = useState(null)
   const [selectedFrameIds, setSelectedFrameIds] = useState(null)
   const [job, setJob] = useState(null)
@@ -942,6 +944,11 @@ export default function StudioPage() {
 
   const handleStartTraining = async (mode) => {
     if (!draft) return
+    if (mode === 'precise' && !PRECISE_TRAINING_ENABLED) {
+      setTrainError('精训管线待优化，暂未开放')
+      toast.info('精训管线待优化，暂未开放')
+      return
+    }
     setTrainError('')
     if (pendingRef.current) await flushSave()
     setStarting(true)
@@ -1182,7 +1189,7 @@ export default function StudioPage() {
                 {(cfg?.training_modes || [
                   { key: 'precise', label: '精训', desc: 'v17 流程：联合精修 matrix / gamma / coef8（ΔE00 polish），再拟合 405 网格' },
                   { key: 'quick', label: '快速拟合', desc: '从 cube 格点秒级拟合（显示域 cube）' },
-                ]).map((m) => {
+                ]).filter((m) => PRECISE_TRAINING_ENABLED || m.key !== 'precise').map((m) => {
                   const selected = trainMode === m.key
                   const isQuick = m.key === 'quick'
                   const blocked = isQuick && !quickAllowed
@@ -1209,13 +1216,25 @@ export default function StudioPage() {
                           {!readiness.base
                             ? '快速拟合需要本地基础风格包。'
                             : draft?.source?.format !== 'cube'
-                              ? 'DCP 不支持快速拟合，请使用精训。'
+                              ? 'DCP 精训管线待优化，当前暂不支持训练。'
                               : '快速拟合仅支持显示域 .cube（当前输入域不是 display）。'}
                         </div>
                       ) : null}
                     </button>
                   )
                 })}
+                {!PRECISE_TRAINING_ENABLED ? (
+                  <div className="rounded-xl border border-dashed border-line bg-bg/20 p-3.5 opacity-75">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[13px] font-semibold text-dim">精训</span>
+                      <Badge tone="warn">管线待优化</Badge>
+                      <span className="ml-auto text-[11px] text-faint">暂未开放</span>
+                    </div>
+                    <div className="mt-1.5 text-[11.5px] leading-relaxed text-faint">
+                      v17 联合精修流程暂时隐藏，待管线优化完成后重新开放；当前请使用快速拟合。
+                    </div>
+                  </div>
+                ) : null}
               </div>
             </section>
 
@@ -1389,7 +1408,7 @@ export default function StudioPage() {
                   仅支持显示域 3D .cube，预调同样会烘焙进目标。适合秒级查看机内近似效果。
                 </p>
                 <p className="text-[11px] leading-relaxed text-faint">
-                  若需要更高还原度或 DCP，请使用「精训」。
+                  精训管线待优化，当前暂未开放；DCP 精训也暂不可用。
                 </p>
                 <div className="border-t border-line pt-3">
                   <div className="flex items-center justify-between gap-2">
@@ -1459,7 +1478,13 @@ export default function StudioPage() {
                     : !preciseReady
                       ? (!readiness.base ? '请先配置本地基础风格包' : '请先配置本地训练关键参数')
                       : '训练完成后自动进入第 4 步对比验收')
-                  : (quickAllowed ? '预计数秒完成并生成对比结果' : (!readiness.base ? '需要先配置本地基础风格包' : '当前文件不满足快速拟合条件'))}
+                  : (quickAllowed
+                    ? '预计数秒完成并生成对比结果'
+                    : !readiness.base
+                      ? '需要先配置本地基础风格包'
+                      : draft?.source?.format !== 'cube'
+                        ? 'DCP 精训管线待优化，当前暂不支持训练'
+                        : '快速拟合仅支持显示域 .cube')}
               </span>
             </section>
           </>
@@ -1495,14 +1520,12 @@ export default function StudioPage() {
             <Badge tone={readiness.base ? 'good' : 'warn'}>{readiness.base ? '就绪' : '未配置'}</Badge>
           </div>
           <div className="flex items-center justify-between text-[12px]">
-            <span className="text-dim">训练关键参数</span>
-            <Badge tone={readiness.params ? 'good' : 'warn'}>{readiness.params ? '本地已配置' : '未配置'}</Badge>
+            <span className="text-dim">精训管线</span>
+            <Badge tone="warn">待优化 · 暂未开放</Badge>
           </div>
-          {!readiness.base || !readiness.params ? (
+          {!readiness.base ? (
             <Notice tone="warn">
-              {!readiness.base
-                ? '快速拟合与精训都需要本地基础风格包（data/studio/base_pack/，不入公开仓库）。'
-                : '快速拟合可直接使用；精训还需本地 training_params.json（不入公开仓库）。'}
+              快速拟合需要本地基础风格包（data/studio/base_pack/，不入公开仓库）。精训管线待优化，暂未开放。
             </Notice>
           ) : null}
         </section>
@@ -1556,7 +1579,7 @@ export default function StudioPage() {
       <EmptyState
         icon={IconWand}
         title="尚无训练结果"
-        desc="请先完成快速拟合或精训，再查看对比验收。"
+        desc="请先完成快速拟合，再查看对比验收；精训管线待优化，暂未开放。"
         action={<button type="button" className="btn-primary" onClick={() => setStep(3)}>前往训练拟合</button>}
       />
     </div>
@@ -2196,7 +2219,7 @@ export default function StudioPage() {
                     ) : (
                       <section className="panel p-4">
                         <div className="mb-2 text-[13px] font-semibold text-ink">输入域</div>
-                        <Notice tone="info">DCP 对齐 v17 管线：相机 Edit 渲染 → ProPhoto → color-only 便携 look → 饱和度 0.78，无需选择输入域。</Notice>
+                        <Notice tone="info">DCP 对齐 v17 管线：相机 Edit 渲染 → ProPhoto → color-only 便携 look → 饱和度 0.78，无需选择输入域；精训管线待优化，当前暂不支持训练。</Notice>
                       </section>
                     )}
                   </div>
@@ -2343,30 +2366,42 @@ export default function StudioPage() {
                       <IconChevronLeft className="h-3.5 w-3.5" />
                       返回导入校验
                     </button>
+                    {PRECISE_TRAINING_ENABLED ? (
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        disabled={starting || !preciseReady}
+                        title={preciseReady ? '按 v17 流程联合精修 matrix/gamma/coef8，再拟合 405 网格' : '需要本地训练关键参数与基础风格包'}
+                        onClick={() => handleStartTraining('precise')}
+                      >
+                        <IconWand className="h-3.5 w-3.5" />
+                        开始精训
+                      </button>
+                    ) : (
+                      <span className="inline-flex items-center gap-1.5 text-[11.5px] text-faint">
+                        <Badge tone="warn">精训</Badge>
+                        管线待优化
+                      </span>
+                    )}
                     <button
                       type="button"
-                      className="btn-primary"
-                      disabled={starting || !preciseReady}
-                      title={preciseReady ? '按 v17 流程联合精修 matrix/gamma/coef8，再拟合 405 网格' : '需要本地训练关键参数与基础风格包'}
-                      onClick={() => handleStartTraining('precise')}
-                    >
-                      <IconWand className="h-3.5 w-3.5" />
-                      开始精训
-                    </button>
-                    <button
-                      type="button"
-                      className="btn"
+                      className={cn(PRECISE_TRAINING_ENABLED ? 'btn' : 'btn-primary')}
                       disabled={starting || !quickAllowed}
-                      title={quickAllowed ? '从 cube 格点秒级拟合' : '快速拟合仅支持显示域 .cube'}
+                      title={quickAllowed
+                        ? '从 cube 格点秒级拟合'
+                        : draft.source.format !== 'cube'
+                          ? 'DCP 精训管线待优化，当前暂不支持训练'
+                          : '快速拟合仅支持显示域 .cube'}
                       onClick={() => handleStartTraining('quick')}
                     >
-                      快速拟合
+                      <IconWand className="h-3.5 w-3.5" />
+                      开始快速拟合
                     </button>
                     <button type="button" className="btn" onClick={() => setStep(3)}>
                       训练设置
                     </button>
                     <span className="text-[11.5px] text-faint">
-                      预调会烘焙进训练目标；完成后进入对比验收，满意才入库。
+                      精训管线待优化，当前仅开放快速拟合；预调会烘焙进训练目标，完成后进入对比验收，满意才入库。
                     </span>
                     {trainError ? <span className="text-[11.5px] text-bad">{trainError}</span> : null}
                   </section>
@@ -2527,7 +2562,7 @@ export default function StudioPage() {
             </div>
           )}
           <div className="mt-3 border-t border-line pt-3 text-[11.5px] leading-relaxed text-faint">
-            已接入：导入校验、真实目标预览与专业预调、快速拟合、精训（v17：matrix/gamma/coef8 联合 polish + 405 网格 + 重放校验）、对比验收、单 Look 入库与 v1 兼容导出；以及「从已有 Look 微调」路径（原生参数直改，不走训练拟合）。
+            已接入：导入校验、真实目标预览与专业预调、快速拟合、对比验收、单 Look 入库与 v1 兼容导出；以及「从已有 Look 微调」路径（原生参数直改，不走训练拟合）。精训（v17）管线待优化，暂未开放。
           </div>
         </section>
       </div>

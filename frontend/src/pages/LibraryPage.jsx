@@ -41,7 +41,6 @@ export default function LibraryPage() {
   const [detail, setDetail] = useState(null)
   const [loadingDetail, setLoadingDetail] = useState(false)
   const [detailError, setDetailError] = useState('')
-  const [packQuery, setPackQuery] = useState('')
   const [lookQuery, setLookQuery] = useState('')
   const [importing, setImporting] = useState(null)
   const [deleting, setDeleting] = useState(false)
@@ -142,8 +141,13 @@ export default function LibraryPage() {
     }
   }, [selectedId])
 
+  const totalLooks = useMemo(
+    () => packs.reduce((sum, p) => sum + Number(p.look_count || 0), 0),
+    [packs],
+  )
+
   const filteredPacks = useMemo(() => {
-    const q = packQuery.trim().toLowerCase()
+    const q = globalQuery.trim().toLowerCase()
     if (!q) return packs
     const sourceLabel = (s) => (s === 'built' ? '组包' : s === 'studio' ? '工坊训练' : '导入')
     return packs.filter((p) =>
@@ -151,7 +155,7 @@ export default function LibraryPage() {
         String(v || '').toLowerCase().includes(q),
       ),
     )
-  }, [packs, packQuery])
+  }, [packs, globalQuery])
 
   const visibleLooks = useMemo(() => {
     const rows = detail?.looks || []
@@ -320,7 +324,7 @@ export default function LibraryPage() {
     <div className="mx-auto max-w-[1600px] p-3 sm:p-6">
       <PageHeader
         title="素材库"
-        desc="本地 SQLite LUT 包库：导入 ZVLOOK01 v1/v2 包，查看每个 Look 的默认参数，或加入组包清单。"
+        desc={`本地素材库：${packs.length} 个包 · ${totalLooks} 个 Look，支持跨包搜索、编辑信息与加入组包`}
       >
         <button type="button" className="btn-primary" onClick={() => inputRef.current?.click()}>
           <IconUpload className="h-4 w-4" />
@@ -339,22 +343,6 @@ export default function LibraryPage() {
         />
       </PageHeader>
 
-      <div className="panel mb-4 flex flex-wrap items-center gap-2 p-3">
-        <SearchInput
-          value={globalQuery}
-          onChange={setGlobalQuery}
-          placeholder="跨包搜索 Look：名称 / Look ID / 短码 / 包名"
-          className="min-w-[220px] flex-1"
-        />
-        {globalQuery.trim() ? (
-          <button type="button" className="btn-ghost shrink-0 px-2 py-1 text-[11.5px]" onClick={() => setGlobalQuery('')}>
-            清除搜索
-          </button>
-        ) : (
-          <span className="text-[11px] text-faint">搜索整个素材库内所有包的 Look</span>
-        )}
-      </div>
-
       {packsError ? (
         <Notice
           tone="bad"
@@ -369,108 +357,38 @@ export default function LibraryPage() {
         </Notice>
       ) : null}
 
-      {globalQuery.trim() ? (
-        <section className="panel overflow-hidden">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3 sm:px-5">
-            <div className="flex items-center gap-2">
-              <span className="text-[13.5px] font-semibold text-ink">跨包 Look 搜索结果</span>
-              <Badge tone="default">{globalResults.length}</Badge>
-            </div>
-            <span className="text-[11.5px] text-faint">关键词：{globalQuery.trim()}</span>
-          </div>
-          {globalError ? (
-            <div className="p-4">
-              <Notice tone="bad">搜索失败：{globalError}</Notice>
-            </div>
-          ) : globalLoading ? (
-            <div className="flex items-center justify-center gap-2 px-4 py-12 text-[12.5px] text-dim">
-              <Spinner className="h-4 w-4 text-accent" />
-              正在搜索全部 Look…
-            </div>
-          ) : globalResults.length === 0 ? (
-            <EmptyState
-              icon={IconLibrary}
-              title="没有匹配的 Look"
-              desc="可尝试 Look 名称、Look ID、短码或包名"
-              className="py-14"
-            />
-          ) : (
-            <div className="divide-y divide-line/60">
-              {globalResults.map((l) => {
-                const inCart = cart.has(l.id)
-                return (
-                  <div key={l.id} className="flex flex-wrap items-center gap-3 px-4 py-3 sm:px-5">
-                    <span className="shrink-0 rounded-md border border-accent/30 bg-accent/10 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-accent">
-                      {l.code}
-                    </span>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="truncate text-[13px] font-medium text-ink" title={l.name}>
-                          {l.name}
-                        </span>
-                        <span className="truncate font-mono text-[10.5px] text-faint" title={l.look_id}>
-                          {l.look_id}
-                        </span>
-                        {l.is_v2 ? <Badge tone="info">v2</Badge> : <Badge tone="warn">v1 旧版</Badge>}
-                        {l.grid_enabled ? <Badge tone="good">网格</Badge> : null}
-                      </div>
-                      <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-faint">
-                        <button
-                          type="button"
-                          className="text-accent hover:underline"
-                          onClick={() => openPack(l.pack_id)}
-                          title="打开所在包"
-                        >
-                          {l.pack_name}
-                        </button>
-                        <span>v{l.pack_version}</span>
-                        <span>槽 {l.slot}</span>
-                        <span className="text-dim">{fmtAdjustSummary(l)}</span>
-                      </div>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <button type="button" className="btn px-2 py-1 text-[12px]" onClick={() => previewLook(l)}>
-                        <IconEye className="h-3.5 w-3.5" />
-                        预览
-                      </button>
-                      <button
-                        type="button"
-                        className={cn('px-2 py-1 text-[12px]', inCart ? 'btn' : 'btn-primary')}
-                        onClick={() => addGlobalLook(l)}
-                        disabled={inCart}
-                      >
-                        {inCart ? (
-                          <>
-                            <IconCheck className="h-3.5 w-3.5 text-good" />
-                            已加入
-                          </>
-                        ) : (
-                          <>
-                            <IconPlus className="h-3.5 w-3.5" />
-                            加入组包
-                          </>
-                        )}
-                      </button>
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
-          )}
-        </section>
-      ) : null}
-
-      <div className={cn('flex flex-col gap-4 xl:flex-row xl:items-start', globalQuery.trim() && 'hidden')}>
+      <div className="flex flex-col gap-4 xl:flex-row xl:items-start">
         {/* 左：包列表 */}
-        <section className="panel flex w-full shrink-0 flex-col overflow-hidden xl:w-[330px]">
-          <div className="space-y-2.5 border-b border-line p-3">
-            <SearchInput value={packQuery} onChange={setPackQuery} placeholder="搜索包名 / 摘要 / 来源" />
+        <section className="panel flex w-full shrink-0 flex-col overflow-hidden xl:w-[320px]">
+          <div className="space-y-2 border-b border-line p-3">
+            <div className="flex items-center justify-between gap-2 px-0.5">
+              <div className="flex items-center gap-1.5 text-[11.5px] text-dim">
+                <IconLibrary className="h-3.5 w-3.5 text-accent" />
+                <span>{packs.length} 个包</span>
+                <span className="text-faint">·</span>
+                <span>{totalLooks} 个 Look</span>
+              </div>
+              {globalQuery.trim() ? (
+                <button
+                  type="button"
+                  className="text-[11px] text-faint transition-colors hover:text-ink"
+                  onClick={() => setGlobalQuery('')}
+                >
+                  清除搜索
+                </button>
+              ) : null}
+            </div>
+            <SearchInput
+              value={globalQuery}
+              onChange={setGlobalQuery}
+              placeholder="搜索全部 Look / 包名 / ID / 短码"
+            />
             <DropSurface onFiles={importFiles} disabled={Boolean(importing)}>
               <button
                 type="button"
                 onClick={() => inputRef.current?.click()}
                 disabled={Boolean(importing)}
-                className="flex w-full items-center justify-center gap-2 rounded-lg border border-dashed border-line2 bg-bg/40 px-3 py-2.5 text-[12px] text-dim transition-colors hover:border-accent/45 hover:text-ink disabled:opacity-60"
+                className="flex w-full items-center justify-center gap-2 rounded-lg border border-dashed border-line2 bg-bg/40 px-3 py-2 text-[11.5px] text-dim transition-colors hover:border-accent/45 hover:text-ink disabled:opacity-60"
               >
                 {importing ? (
                   <>
@@ -490,7 +408,7 @@ export default function LibraryPage() {
             ) : null}
           </div>
 
-          <div className="max-h-[360px] overflow-y-auto xl:max-h-[calc(100vh-290px)]">
+          <div className="max-h-[360px] min-h-0 flex-1 overflow-y-auto xl:max-h-[calc(100vh-235px)]">
             {loadingPacks && packs.length === 0 ? (
               <div className="flex items-center justify-center gap-2 px-4 py-10 text-[12.5px] text-dim">
                 <Spinner className="h-4 w-4" />
@@ -500,7 +418,7 @@ export default function LibraryPage() {
               <EmptyState
                 icon={IconLibrary}
                 title={packs.length === 0 ? '素材库为空' : '没有匹配的包'}
-                desc={packs.length === 0 ? '导入 .bin 包开始建立你的 Look 库' : '换个关键词试试'}
+                desc={packs.length === 0 ? '导入 .bin 包开始建立你的 Look 库' : '可查看右侧跨包 Look 搜索结果'}
                 className="py-10"
               />
             ) : (
@@ -511,9 +429,12 @@ export default function LibraryPage() {
                     <button
                       key={p.id}
                       type="button"
-                      onClick={() => setSelectedId(p.id)}
+                      onClick={() => {
+                        setSelectedId(p.id)
+                        if (globalQuery.trim()) setGlobalQuery('')
+                      }}
                       className={cn(
-                        'relative block w-full px-3.5 py-3 text-left transition-colors',
+                        'relative block w-full px-3.5 py-2.5 text-left transition-colors',
                         active ? 'bg-accent/8' : 'hover:bg-panel2/50',
                       )}
                     >
@@ -536,6 +457,11 @@ export default function LibraryPage() {
                             : p.source === 'built' ? '组包' : '导入'}
                         </Badge>
                       </div>
+                      {p.filename && p.filename !== `${p.name}.bin` ? (
+                        <div className="mt-1 truncate font-mono text-[10.5px] text-faint" title={p.filename}>
+                          {p.filename}
+                        </div>
+                      ) : null}
                       <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-faint">
                         <span>{p.look_count} Looks</span>
                         <span>{fmtSize(p.size)}</span>
@@ -550,9 +476,106 @@ export default function LibraryPage() {
           </div>
         </section>
 
-        {/* 右：包详情 */}
+        {/* 右：包详情 / 跨包搜索结果 */}
         <section className="panel min-w-0 flex-1 overflow-hidden">
-          {!selectedId ? (
+          {globalQuery.trim() ? (
+            <>
+              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-line px-4 py-3.5 sm:px-5 sm:py-4">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="text-[16px] font-semibold text-ink">跨包 Look 搜索</h2>
+                    <Badge tone="default">{globalLoading ? '搜索中' : `${globalResults.length} 个结果`}</Badge>
+                  </div>
+                  <div className="mt-1 truncate text-[11.5px] text-faint">
+                    关键词：<span className="font-mono text-dim">{globalQuery.trim()}</span>
+                  </div>
+                </div>
+                <button type="button" className="btn-ghost px-2 py-1 text-[11.5px]" onClick={() => setGlobalQuery('')}>
+                  清除搜索
+                </button>
+              </div>
+              {globalError ? (
+                <div className="p-5">
+                  <Notice tone="bad">搜索失败：{globalError}</Notice>
+                </div>
+              ) : globalLoading && globalResults.length === 0 ? (
+                <div className="flex items-center justify-center gap-2 px-4 py-16 text-[12.5px] text-dim">
+                  <Spinner className="h-4 w-4 text-accent" />
+                  正在搜索全部 Look…
+                </div>
+              ) : globalResults.length === 0 ? (
+                <EmptyState
+                  icon={IconLibrary}
+                  title="没有匹配的 Look"
+                  desc="可尝试 Look 名称、Look ID、短码或包名"
+                  className="py-16"
+                />
+              ) : (
+                <div className="max-h-[calc(100vh-220px)] divide-y divide-line/60 overflow-y-auto">
+                  {globalResults.map((l) => {
+                    const inCart = cart.has(l.id)
+                    return (
+                      <div key={l.id} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3.5 transition-colors hover:bg-panel2/40 sm:px-5">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="shrink-0 rounded-md border border-accent/30 bg-accent/10 px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-accent">
+                              {l.code}
+                            </span>
+                            <span className="truncate text-[13px] font-medium text-ink" title={l.name}>
+                              {l.name}
+                            </span>
+                            <span className="max-w-[180px] truncate font-mono text-[10.5px] text-faint" title={l.look_id}>
+                              {l.look_id}
+                            </span>
+                            {l.is_v2 ? <Badge tone="info">v2</Badge> : <Badge tone="warn">v1 旧版</Badge>}
+                            {l.grid_enabled ? <Badge tone="good">网格</Badge> : null}
+                          </div>
+                          <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-faint">
+                            <button
+                              type="button"
+                              className="inline-flex items-center gap-1 rounded-md border border-line px-1.5 py-0.5 text-accent transition-colors hover:border-accent/45"
+                              onClick={() => openPack(l.pack_id)}
+                              title="打开所在包"
+                            >
+                              <IconLibrary className="h-3 w-3" />
+                              {l.pack_name}
+                            </button>
+                            <span>v{l.pack_version}</span>
+                            <span>槽 {l.slot}</span>
+                            <span className="text-dim">{fmtAdjustSummary(l)}</span>
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <button type="button" className="btn px-2 py-1 text-[12px]" onClick={() => previewLook(l)}>
+                            <IconEye className="h-3.5 w-3.5" />
+                            预览
+                          </button>
+                          <button
+                            type="button"
+                            className={cn('px-2 py-1 text-[12px]', inCart ? 'btn' : 'btn-primary')}
+                            onClick={() => addGlobalLook(l)}
+                            disabled={inCart}
+                          >
+                            {inCart ? (
+                              <>
+                                <IconCheck className="h-3.5 w-3.5 text-good" />
+                                已加入
+                              </>
+                            ) : (
+                              <>
+                                <IconPlus className="h-3.5 w-3.5" />
+                                加入组包
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </>
+          ) : !selectedId ? (
             <EmptyState
               icon={IconLibrary}
               title="选择或导入一个 LUT 包"
@@ -578,7 +601,7 @@ export default function LibraryPage() {
             <>
               <div className="border-b border-line px-4 py-3.5 sm:px-5 sm:py-4">
                 <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <h2 className="text-[16px] font-semibold break-all text-ink">{detail.name}</h2>
                       <Badge tone="default">v{detail.version}</Badge>
@@ -589,26 +612,13 @@ export default function LibraryPage() {
                       </Badge>
                       <Badge tone="accent">{detail.look_count} Looks</Badge>
                     </div>
-                    <div className="mt-2.5 flex flex-wrap gap-x-4 gap-y-1.5 text-[11.5px] text-faint">
-                      <span>
-                        文件 <span className="font-mono text-dim">{detail.filename}</span>
-                      </span>
-                      <span>
-                        大小 <span className="text-dim">{fmtSize(detail.size)}</span>
-                      </span>
-                      <span>
-                        digest <span className="font-mono text-dim">{detail.digest}</span>
-                      </span>
-                      <span title={detail.md5}>
-                        md5 <span className="font-mono text-dim">{detail.md5.slice(0, 12)}…</span>
-                      </span>
-                      <span>
-                        入库 <span className="text-dim">{detail.created_at}</span>
-                      </span>
-                    </div>
                   </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="flex flex-wrap items-center justify-end gap-1.5">
                     {loadingDetail ? <Spinner className="mr-1 h-4 w-4 text-accent" /> : null}
+                    <button type="button" className="btn-primary" onClick={addAll}>
+                      <IconLayers className="h-3.5 w-3.5" />
+                      全部加入组包
+                    </button>
                     <button
                       type="button"
                       className="btn"
@@ -619,7 +629,7 @@ export default function LibraryPage() {
                     </button>
                     <a className="btn" href={`/api/library/packs/${detail.id}/download`} download title="ZVLOOK01 v2 包（当前相机生态）">
                       <IconDownload className="h-3.5 w-3.5" />
-                      下载 .bin（v2）
+                      v2 .bin
                     </a>
                     <a
                       className="btn"
@@ -628,22 +638,36 @@ export default function LibraryPage() {
                       title="ZVLOOK01 v1 兼容包（2156 B/条，不含 coef24，社区/旧插件用）"
                     >
                       <IconDownload className="h-3.5 w-3.5" />
-                      下载 v1 兼容
+                      v1 兼容
                     </a>
-                    <button type="button" className="btn" onClick={addAll}>
-                      <IconLayers className="h-3.5 w-3.5" />
-                      全部加入组包
-                    </button>
                     <button
                       type="button"
-                      className="btn-danger"
+                      className="btn-danger px-2.5"
                       onClick={() => deletePack(detail)}
                       disabled={deleting}
+                      title="删除包"
                     >
                       {deleting ? <Spinner className="h-3.5 w-3.5" /> : <IconTrash className="h-3.5 w-3.5" />}
                       删除
                     </button>
                   </div>
+                </div>
+                <div className="mt-3 grid grid-cols-1 gap-x-5 gap-y-1.5 border-t border-line/60 pt-3 text-[11.5px] text-faint sm:grid-cols-2 xl:grid-cols-3">
+                  <span className="min-w-0 truncate" title={detail.filename}>
+                    文件 <span className="font-mono text-dim">{detail.filename}</span>
+                  </span>
+                  <span>
+                    大小 <span className="text-dim">{fmtSize(detail.size)}</span>
+                  </span>
+                  <span>
+                    入库 <span className="text-dim">{detail.created_at}</span>
+                  </span>
+                  <span className="min-w-0 truncate">
+                    digest <span className="font-mono text-dim">{detail.digest}</span>
+                  </span>
+                  <span className="min-w-0 truncate" title={detail.md5}>
+                    md5 <span className="font-mono text-dim">{detail.md5.slice(0, 12)}…</span>
+                  </span>
                 </div>
               </div>
 
@@ -678,16 +702,19 @@ export default function LibraryPage() {
                 </div>
               ) : null}
 
-              <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 sm:px-5">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3 sm:px-5">
+                <div className="flex items-center gap-2">
+                  <span className="text-[13px] font-semibold text-ink">Look 列表</span>
+                  <Badge tone="default">
+                    {visibleLooks.length} / {detail.looks?.length || 0}
+                  </Badge>
+                </div>
                 <SearchInput
                   value={lookQuery}
                   onChange={setLookQuery}
                   placeholder="在包内搜索 Look 名称 / ID / 短码"
                   className="w-full sm:w-[280px]"
                 />
-                <span className="text-[11.5px] text-faint">
-                  显示 {visibleLooks.length} / {detail.looks?.length || 0} 个 Look
-                </span>
               </div>
 
               {visibleLooks.length === 0 ? (
@@ -699,12 +726,11 @@ export default function LibraryPage() {
                 />
               ) : (
                 <>
-                <div className="hidden max-h-[480px] min-h-[200px] overflow-auto border-t border-line md:block xl:max-h-[calc(100vh-390px)]">
-                  <table className="w-full min-w-[720px] text-left text-[12.5px]">
+                <div className="hidden max-h-[560px] min-h-[220px] overflow-auto md:block xl:max-h-[calc(100vh-390px)]">
+                  <table className="w-full min-w-[660px] text-left text-[12.5px]">
                     <thead className="sticky top-0 z-10 bg-panel2 text-[11.5px] text-faint">
                       <tr>
-                        <th className="w-12 px-4 py-2.5 font-medium">#</th>
-                        <th className="w-16 px-2 py-2.5 font-medium">短码</th>
+                        <th className="w-12 px-4 py-2.5 font-medium">槽</th>
                         <th className="px-2 py-2.5 font-medium">Look</th>
                         <th className="px-2 py-2.5 font-medium">默认参数</th>
                         <th className="px-2 py-2.5 font-medium">特性</th>
@@ -716,21 +742,23 @@ export default function LibraryPage() {
                         const inCart = cart.has(l.id)
                         return (
                           <tr key={l.id} className="align-middle transition-colors hover:bg-panel2/40">
-                            <td className="px-4 py-2.5 font-mono text-[11px] text-faint">{l.slot}</td>
-                            <td className="px-2 py-2.5">
-                              <span className="rounded-md border border-accent/30 bg-accent/10 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-accent">
-                                {l.code}
-                              </span>
-                            </td>
-                            <td className="max-w-[220px] px-2 py-2.5">
-                              <div className="truncate text-ink" title={l.name}>
-                                {l.name}
+                            <td className="px-4 py-2.5 font-mono text-[11px] text-faint">#{l.slot}</td>
+                            <td className="max-w-[250px] px-2 py-2.5">
+                              <div className="flex items-start gap-2">
+                                <span className="mt-0.5 shrink-0 rounded-md border border-accent/30 bg-accent/10 px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-accent">
+                                  {l.code}
+                                </span>
+                                <div className="min-w-0">
+                                  <div className="truncate text-[13px] text-ink" title={l.name}>
+                                    {l.name}
+                                  </div>
+                                  <div className="truncate font-mono text-[10.5px] text-faint" title={l.look_id}>
+                                    {l.look_id}
+                                  </div>
+                                </div>
                               </div>
-                              <div className="truncate font-mono text-[10.5px] text-faint" title={l.look_id}>
-                                {l.look_id}
-                              </div>
                             </td>
-                            <td className="max-w-[260px] px-2 py-2.5 text-[11.5px] leading-relaxed text-dim">
+                            <td className="max-w-[320px] px-2 py-2.5 text-[11px] leading-relaxed text-dim">
                               {fmtAdjustSummary(l)}
                             </td>
                             <td className="px-2 py-2.5">
@@ -750,7 +778,6 @@ export default function LibraryPage() {
                                   title="编辑 Look 名称 / ID"
                                 >
                                   <IconEdit className="h-3.5 w-3.5" />
-                                  编辑
                                 </button>
                                 <button
                                   type="button"
@@ -790,7 +817,7 @@ export default function LibraryPage() {
                 </div>
 
                 {/* 移动端：Look 卡片列表 */}
-                <div className="max-h-[460px] divide-y divide-line/60 overflow-y-auto border-t border-line md:hidden">
+                <div className="max-h-[460px] divide-y divide-line/60 overflow-y-auto md:hidden">
                   {visibleLooks.map((l) => {
                     const inCart = cart.has(l.id)
                     return (
