@@ -1,15 +1,14 @@
 """LUT 效果示意渲染（PC 端 look 管线）。
 
 输入域与仓库训练/相机实现对齐：
-  - ARW：经 arw_worker.py（rawpy + sony-look-bridge）调 front_end_sony 得到
+  - ARW：经 arw_worker.py（rawpy + 本地配置的上游解码模块）得到
     相机线性 raw / 16383，直接进入模型，与训练/replay 同域。
   - JPG/PNG：按 fit_look.invert_st_to_base_linear 反推相机 Standard 渲染前的
     线性域（stock gamma96 + ST 矩阵逆），是近似入口（高光已裁切）。
 之后统一走：matrix/1024 → gamma96（与 STOCK_GAMMA 按 strength 混合，再套
 contrast/highlights/shadows/fade 的 tone10）→ 8 项 coef 色度 → 405 网格
 （5×9×9，nonlinear 色度压扩）。
-数学模型来源：new_training_v11/edit_truth.py、grid405.py，
-adjust 混合语义来源：src/fl4_kmod/module_fl4.c、stub_fl4.c。
+数学模型与机内调参语义按项目内部实现对齐；此处仅保留渲染所需部分。
 """
 from __future__ import annotations
 
@@ -32,7 +31,7 @@ FULL14 = 16383.0
 REPO_ROOT = Path(__file__).resolve().parents[1]
 IDENTITY_COEF = np.array([-42, -86, -42, -86, 64, 64, 64, 64], dtype=np.int64)
 
-# 96 点 10-bit gamma 轴（与 edit_truth.gamma_axis 一致）
+# 96 点 10-bit gamma 轴（与内部模型一致）
 _AXIS_STARTS = (0, 32, 64, 128, 256, 512, 1024, 2048, 4096)
 _AXIS_WIDTHS = (32, 32, 64, 128, 256, 512, 1024, 2048, 4096)
 _AXIS_EXPONENTS = (2, 2, 3, 4, 4, 4, 4, 3, 3)
@@ -44,7 +43,7 @@ GAMMA_AXIS = np.asarray(
 ) / (128.0 * 16383.0)
 _GAMMA_X = np.r_[0.0, GAMMA_AXIS]
 
-# 相机原厂 10-bit 曲线（stub_fl4.c stock_gamma10）
+# 相机原厂 10-bit 曲线（机内原厂曲线）
 STOCK_GAMMA10 = (
     15, 30, 47, 63, 80, 97, 113, 129, 145, 160, 174, 188,
     201, 214, 226, 239, 250, 262, 273, 285, 296, 307, 318, 329,
@@ -442,7 +441,7 @@ def decode_arw_base_linear(image_bytes: bytes, max_side: int = 1100,
             detail = (proc.stderr or proc.stdout or "").strip().splitlines()
             last_err = (detail[-1] if detail else f"{py}: worker 退出码 {proc.returncode}")
         raise ArwUnavailable(
-            "ARW 预览需要 rawpy + sony-look-bridge（可用环境变量 LUT_STUDIO_PYTHON 指定带 rawpy 的虚拟环境）；"
+            "ARW 预览需要 rawpy 与本机 ARW 解码上游模块（可用环境变量 LUT_STUDIO_PYTHON 指定带 rawpy 的虚拟环境，并配置 data/studio/arw_worker.json）；"
             + (f"最近错误：{last_err}" if last_err else "未找到可用 Python 解释器"))
     finally:
         shutil.rmtree(workdir, ignore_errors=True)

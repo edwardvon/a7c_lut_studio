@@ -1,9 +1,13 @@
-"""ARW 解码工作脚本（由平台服务器用带 rawpy + sony-look-bridge 的解释器调用）。
+"""ARW 解码工作脚本（由平台服务器用带 rawpy 的解释器调用）。
+
+上游解码模块不入库，由环境变量 LUT_STUDIO_UPSTREAM_DIR 或本地配置
+data/studio/arw_worker.json（字段：upstream_dir / sys_path / module）指定。
 
 用法: python arw_worker.py <input.ARW> <output.npy> [scale]
-输出 float32 数组 (h,w,3) = front_end_sony(...) / 16383，
-即训练/replay 使用的白平衡相机线性输入域。
+输出 float32 数组 (h,w,3) 为白平衡相机线性输入域（0..1）。
 """
+import importlib
+import json
 import os
 import sys
 from pathlib import Path
@@ -13,12 +17,35 @@ import numpy as np
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
-def _custom_lut_root() -> Path:
-    """新项目独立存在；ARW 解码复用 a7c_custom_lut 的 edit_truth 与 sony-look-bridge。"""
-    override = os.environ.get("A7C_CUSTOM_LUT_DIR", "").strip()
+def _local_config() -> dict:
+    path = PROJECT_ROOT / "data" / "studio" / "arw_worker.json"
+    try:
+        data = json.loads(path.read_text("utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _upstream_root() -> Path:
+    override = os.environ.get("LUT_STUDIO_UPSTREAM_DIR", "").strip()
     if override:
         return Path(override)
-    return PROJECT_ROOT.parent / "a7c_custom_lut"
+    raw = str(_local_config().get("upstream_dir") or "").strip()
+    if raw:
+        return Path(raw)
+    raise RuntimeError(
+        "未配置 ARW 解码上游目录：请设置 LUT_STUDIO_UPSTREAM_DIR 或 data/studio/arw_worker.json")
+
+
+def _load_upstream_module():
+    cfg = _local_config()
+    module_name = str(cfg.get("module") or "").strip()
+    if not module_name:
+        raise RuntimeError("未配置 ARW 解码模块：请在 data/studio/arw_worker.json 指定 module")
+    rel = str(cfg.get("sys_path") or "").strip()
+    root = _upstream_root()
+    sys.path.insert(0, str(root / rel) if rel else str(root))
+    return importlib.import_module(module_name)
 # LibRaw flip -> np.rot90 次数（逆时针）：5=90° CCW, 6=90° CW, 3=180°
 FLIP_ROT90 = {3: 2, 5: 1, 6: 3}
 
@@ -36,8 +63,7 @@ def main() -> int:
     arw_path = Path(sys.argv[1])
     out_path = Path(sys.argv[2])
     scale = int(sys.argv[3]) if len(sys.argv) > 3 else 4
-    sys.path.insert(0, str(_custom_lut_root() / "new_training_v11"))
-    import edit_truth as ET
+    ET = _load_upstream_module()
 
     lin, look, _looks = ET.load(str(arw_path), style="Standard", scale=scale)
     arr = np.asarray(lin, dtype=np.float32) / np.float32(ET.FULL14)

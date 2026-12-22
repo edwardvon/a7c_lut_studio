@@ -13,14 +13,14 @@
 ## 为什么用它
 
 - **所见即所得**：同一张照片最多并排对比 6 个 Look，原图与渲染图放在同一张卡片里等高排布，差异图一键展开。
-- **贴近机身的输入域**：ARW 走 `rawpy + sony-look-bridge` 的相机线性域解码；JPG / PNG 走 inverse-ST 近似入口，不用凭感觉猜颜色。
+- **贴近机身的输入域**：ARW 走 `rawpy` + 本机配置的上游解码模块进入相机线性域；JPG / PNG 走 inverse-ST 近似入口，不用凭感觉猜颜色。
 - **手动渲染，结果可控**：调整参数或增删 Look 不会偷偷刷新，点「渲染预览」才真正执行一次渲染，避免连续任务堆积。
 - **内置 5 张样张**：横竖构图 RAW 全部提前解码并缓存，进入页面秒开，切到任意内置图立即显示。
 - **从预览到出片一条链**：在素材库挑 Look → 组包生成 ZVLOOK01 v2 → 下载或直接推送相机，全程在同一个窗口完成。
 
 ---
 
-## 四个工作区
+## 五个工作区
 
 ### 预览工作台 · 把 Look 套到你的照片上
 
@@ -32,6 +32,14 @@
 - 差异图默认隐藏；「专注模式」可折叠右侧面板，把空间留给画面。
 - 点击任意画面进入灯箱，用 `←` `→` 切换原图、各 Look 渲染图与差异图。
 - 选图、选 Look、改参数后仅提示「有未应用的更改」，点击「渲染预览」才执行渲染。
+
+### 滤镜工坊 · 把 `.cube` / `.dcp` 加工成机内 Look
+
+- 五步草稿流程：导入校验 → 预览微调 → 训练拟合 → 对比验收 → 入库；草稿保存在 `data/drafts/`，未入库不进入素材库。
+- 对比验收：左侧主画布支持原片 / 分屏对比 / 目标参考 / 机内模拟 / 差异 ×4，可切换训练样张或上传本地 RAW / JPG 样张（不修改训练结果）；右侧检视栏提供画面分析（Gamma / RGB 曲线、直方图、CIELAB 色彩分布、矩阵热图）与拟合指标（all / train / dev / test 的 ΔE00、P95、网格门禁等）。
+- 入库以 Look 为单位：第 5 步只需填写 Look 信息并确认入库，无需填写包名；后端自动派生单 Look 机内包名并生成 v2 包写入素材库，已入库后可下载 v2 / v1 兼容包。
+- 从已有 Look 微调（`/studio/look`）：从素材库选 Look 或上传 `.bin`，左侧机内渲染预览（可拖动浮动直方图 / gamma），右侧「调参 / 参考初调」检视面板；满意后进入独立「入库 Look」页面确认入库（不覆盖源 Look）。
+- 当前精训入口暂隐藏（管线待优化），快速拟合可直接使用。
 
 ### 相机 · 7790 端口管理 SD 卡上的包
 
@@ -103,18 +111,18 @@ python backend/server.py --host 127.0.0.1 --port 8765
 
 | 输入 | 处理方式 |
 |---|---|
-| ARW | `arw_worker.py` 用带 `rawpy` 的解释器调用 `sony-look-bridge` 的 `front_end_sony`，得到相机线性 `raw / 16383`，并按 LibRaw 方向标记旋转；直接进入模型，与训练 / 相机实现同域 |
+| ARW | `arw_worker.py` 用带 `rawpy` 的解释器调用本机配置的上游解码模块，得到相机线性 `raw / 16383`，并按 LibRaw 方向标记旋转；直接进入模型，与训练 / 相机实现同域 |
 | JPG / PNG | 按 `invert_st_to_base_linear` 反推相机 Standard 渲染前的线性域（原厂 gamma96 + ST 矩阵逆），属近似入口（高光已裁切） |
 
 之后统一走：`matrix/1024` → `gamma96`（与 STOCK_GAMMA 按强度混合，再叠加 contrast / highlights / shadows / fade 的 tone10）→ 8 项 coef 色度 → 405 网格（5×9×9 非线性色度压扩）。单次多 Look 渲染在服务端串行执行，避免并发渲染峰值占用过高。
 
-**ARW 解码环境（可选）**：ARW 预览需要一个带 `rawpy` 的 Python 环境及 Look 桥接库，依赖见 `requirements-arw.txt`：
+**ARW 解码环境（可选）**：ARW 预览需要一个带 `rawpy` 的 Python 环境及本机可用的上游解码模块，依赖见 `requirements-arw.txt`：
 
 ```powershell
 python -m pip install -r requirements-arw.txt
 ```
 
-解释器优先读取环境变量 `LUT_STUDIO_PYTHON`，其次尝试项目同级的 Python 虚拟环境目录，最后回退当前解释器；解码脚本默认从同级的训练管线目录加载 `edit_truth.py`，可用环境变量 `A7C_CUSTOM_LUT_DIR` 指向其它位置。环境缺失时仅 ARW 相关功能不可用，JPG / PNG、素材库、组包与相机管理不受影响。
+解释器优先读取环境变量 `LUT_STUDIO_PYTHON`，其次尝试项目同级的 Python 虚拟环境目录，最后回退当前解释器；ARW 解码上游目录与模块名由环境变量 `LUT_STUDIO_UPSTREAM_DIR` 与本地配置 `data/studio/arw_worker.json`（不随仓库发布）指定，本地帧池目录可用 `LUT_STUDIO_TRAINING_FRAMES` 或本地配置 `data/studio/training_frames_dir.txt` 指定。环境缺失时仅 ARW 相关功能不可用，JPG / PNG、素材库、组包与相机管理不受影响。
 
 ---
 
@@ -141,7 +149,8 @@ a7c_lut_studio/
 │  ├─ look_schema.py       recipe schema 校验与二进制打包
 │  ├─ grid_perm.py         405 网格置换表
 │  ├─ render.py            Look 渲染管线（inverse-ST / camera-linear / 缓存复用）
-│  ├─ arw_worker.py        ARW 解码子进程（rawpy + sony-look-bridge）
+│  ├─ arw_worker.py        ARW 解码子进程（需 rawpy 与本地配置的上游解码模块）
+│  ├─ studio/              滤镜工坊后端（草稿、导入校验、预览、拟合、Look 微调、入库）
 │  └─ preprocess_builtin.py 内置 RAW 批量预处理脚本
 ├─ frontend/               React + Vite + Tailwind CSS v4 源码
 ├─ static/                 前端构建产物（npm run build 输出，不入库）
@@ -177,4 +186,4 @@ python -m unittest tests.test_platform -v
 
 ## 说明
 
-本项目是一个独立拆分出来的本地工具项目，后端仅依赖 Python 标准库 + numpy / Pillow，包格式与渲染数学与上游训练管线保持一致；`assets/`、`data/`、`static/` 等本地数据不随仓库发布。
+本项目是一个独立拆分出来的本地工具项目，后端仅依赖 Python 标准库 + numpy / Pillow，包格式与渲染数学与上游训练管线保持一致；`data/`、`static/`、`reports/` 等本地运行数据不随仓库发布。

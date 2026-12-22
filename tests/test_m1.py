@@ -107,15 +107,13 @@ class BundleVersionTests(unittest.TestCase):
             B.build_bundle([recipe, recipe], version=2)
 
     def test_v1_matches_community_packer(self):
-        candidates = [
-            ROOT.parent / "a7c_custom_lut" / "tmp" / "upstream-look-picker-v5.1"
-            / "release" / "v0.3-sd-boot" / "a7c_pack_lut_bundle.py",
-            ROOT.parent / "a7c_custom_lut" / "tmp" / "upstream-look-picker-v5.1"
-            / "tools" / "a7c_pack_lut_bundle.py",
-        ]
+        candidates = []
+        env_script = os.environ.get("LUT_STUDIO_COMMUNITY_PACKER", "").strip()
+        if env_script:
+            candidates.append(Path(env_script))
         script = next((p for p in candidates if p.is_file()), None)
         if script is None:
-            self.skipTest("社区 a7c_pack_lut_bundle.py 不在本地，跳过逐字节对照")
+            self.skipTest("未配置社区打包脚本（LUT_STUDIO_COMMUNITY_PACKER），跳过逐字节对照")
         spec = importlib.util.spec_from_file_location("_community_packer", script)
         cm = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cm)

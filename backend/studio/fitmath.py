@@ -1,4 +1,4 @@
-"""滤镜工坊训练数学（从 new_training_v11 选择性蒸馏，仅依赖 numpy/scipy）。
+"""滤镜工坊训练数学（按内部训练管线实现蒸馏，仅依赖 numpy/scipy）。
 
 包含：
 - A7C 冻结前向模型：matrix_q10 → gamma96 → 8 项 coef 色度 → 5×9×9 非线性压扩网格；
@@ -7,7 +7,7 @@
 - ΔE00 / ΔE76 / 子集指标；
 - 405 网格逻辑序与相机物理序的打包/解包（与 backend/bundle.py 的 GRID_PERMUTATION 对齐）。
 
-不引入 Edit / sony-look-bridge / vendor 数据；原训练管线代码不被修改。
+不引入外部 Edit / 上游运行库 / 厂商私有数据；原训练管线代码不被修改。
 """
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from bundle import GRID_PERMUTATION
 
 FULL14 = 16383.0
 
-# 与 render.py / edit_truth.py 一致的 96 点 10-bit gamma 轴（输入 0..1 线性域）
+# 与 render.py 一致的 96 点 10-bit gamma 轴（输入 0..1 线性域）
 _AXIS_STARTS = (0, 32, 64, 128, 256, 512, 1024, 2048, 4096)
 _AXIS_WIDTHS = (32, 32, 64, 128, 256, 512, 1024, 2048, 4096)
 _AXIS_EXPONENTS = (2, 2, 3, 4, 4, 4, 4, 3, 3)

@@ -13,6 +13,10 @@ data/studio/
 reports/
 tmp/
 
+# 内部资料（不随公开仓库发布）
+docs/plans/
+preview_engine_snapshot/
+
 # 内置预览图预处理缓存（可由 backend/preprocess_builtin.py 重新生成）
 assets/previews/
 

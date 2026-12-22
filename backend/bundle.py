@@ -1,7 +1,7 @@
 """ZVLOOK01（v1/v2）LUT 包的解析、校验、解包与打包。
 
-格式权威实现见本项目 backend/look_schema.py（源自 a7c_custom_lut）；
-短码规则与相机 lutmgr_store.c 的 zvc_make_look_code 保持一致。
+格式权威实现见本项目 backend/look_schema.py；
+短码规则与机内 Look 短码生成规则保持一致。
 """
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ def _load_grid_perm() -> tuple[int, ...]:
 
 GRID_PERMUTATION = _load_grid_perm()
 
-# 与 lutmgr_store.c 的 k_code_exact 一致（大小写不敏感匹配）。
+# 与机内短码匹配规则一致（大小写不敏感匹配）。
 _CODE_EXACT = (
     ("zv1m2-st", "ST"), ("zv1m2-pt", "PT"), ("zv1m2-nt", "NT"),
     ("zv1m2-vv", "VV"), ("zv1m2-vv2", "VV2"), ("zv1m2-fl", "FL"),
@@ -74,7 +74,7 @@ _CODE_PREFIXES = (
 
 
 def make_look_code(look_id: str) -> str:
-    """与相机 zvc_make_look_code 一致的 2-4 字符短码。"""
+    """与机内规则一致的 2-4 字符短码。"""
     if not look_id:
         return "LUT"
     low = look_id.lower()

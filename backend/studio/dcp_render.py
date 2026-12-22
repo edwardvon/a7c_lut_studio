@@ -1,4 +1,4 @@
-"""DCP 渲染器（从 new_training_v11/pipeline/dcp.py 蒸馏，仅保留渲染所需部分）。
+"""DCP 渲染器（按内部训练管线实现蒸馏，仅保留渲染所需部分）。
 
 与训练管线的差异：
 - 不依赖 scipy：ProfileToneCurve 使用本项目内的自然三次样条实现；

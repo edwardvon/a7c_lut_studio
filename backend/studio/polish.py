@@ -1,6 +1,6 @@
 """v17 同款联合 ΔE00 精修（matrix + gamma + coef8，网格冻结后再重拟合）。
 
-从 new_training_v11/pipeline/jointfit.py 选择性蒸馏（纯 numpy/scipy）：
+按内部训练管线联合拟合实现蒸馏（纯 numpy/scipy）：
 - 96 点 gamma 通过 18 个控制节点插值并强制单调；
 - 矩阵带行和软约束（默认 900..1215 q10）+ 风格包先验；
 - coef8 软先验默认 identity（与 v17 --coef-prior identity 一致）；
