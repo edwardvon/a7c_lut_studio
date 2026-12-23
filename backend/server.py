@@ -324,13 +324,36 @@ class Handler(BaseHTTPRequestHandler):
                 fmt = parse_qs(parts.query).get("format", ["v2"])[0]
                 return self._download_pack(int(segs[0]), fmt)
         if path == "/api/library/looks":
-            q = parse_qs(parts.query).get("q", [""])[0]
-            looks = self.server.store.list_looks(q)
+            qs = parse_qs(parts.query)
+            q = qs.get("q", [""])[0]
+            looks = self.server.store.list_looks(
+                q,
+                brand=qs.get("brand", [None])[0],
+                family=qs.get("family", [None])[0],
+                tag=qs.get("tag", [None])[0],
+                eval_status=qs.get("eval_status", [None])[0])
             return self._json(200, {"ok": True, "looks": looks})
         if path.startswith("/api/library/looks/"):
-            seg = path[len("/api/library/looks/"):].strip("/")
-            if seg.isdigit():
-                return self._send_look_detail(int(seg))
+            rest = path[len("/api/library/looks/"):].strip("/")
+            segs = [s for s in rest.split("/") if s]
+            if len(segs) == 1 and segs[0].isdigit():
+                return self._send_look_detail(int(segs[0]))
+            if len(segs) == 2 and segs[0].isdigit() and segs[1] == "evaluations":
+                looks = self.server.store.list_evaluations(int(segs[0]))
+                return self._json(200, {"ok": True, "evaluations": looks})
+        if path == "/api/library/taxonomy":
+            facet = parse_qs(parts.query).get("facet", [None])[0]
+            return self._json(200, {"ok": True, "terms": self.server.store.list_taxonomy(facet)})
+        if path.startswith("/api/library/evaluations/"):
+            segs = [s for s in path[len("/api/library/evaluations/"):].strip("/").split("/") if s]
+            if len(segs) == 1 and segs[0].isdigit():
+                try:
+                    ev = self.server.store.get_evaluation(int(segs[0]))
+                except S.StoreError as exc:
+                    raise ApiError(404, "not_found", str(exc)) from exc
+                return self._json(200, {"ok": True, "evaluation": ev})
+            if len(segs) >= 3 and segs[0].isdigit() and segs[1] == "asset":
+                return self._send_eval_asset(int(segs[0]), "/".join(segs[2:]))
         if path.startswith("/api/render/result/"):
             rest = path[len("/api/render/result/"):]
             segs = [s for s in rest.split("/") if s]
@@ -476,7 +499,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = self._studio_call(
                     lambda: service.render_review_image(segs[0], filename, data))
                 return self._json(200, {"ok": True, **result})
-            if len(segs) == 2 and segs[1] in ("preview", "train", "approve", "look-preview"):
+            if len(segs) == 2 and segs[1] in ("preview", "train", "approve",
+                                              "look-preview", "evaluate"):
                 body = self._read_body(MAX_JSON_BYTES)
                 try:
                     req = json.loads(body.decode("utf-8") or "{}")
@@ -489,6 +513,8 @@ class Handler(BaseHTTPRequestHandler):
                     result = self._studio_call(lambda: service.start_training(segs[0], req))
                 elif segs[1] == "look-preview":
                     result = self._studio_call(lambda: service.render_look_preview(segs[0], req))
+                elif segs[1] == "evaluate":
+                    result = self._studio_call(lambda: service.evaluate_draft(segs[0], req))
                 else:
                     result = self._studio_call(lambda: service.approve_draft(segs[0], req))
                 return self._json(200, {"ok": True, **result})
@@ -527,16 +553,35 @@ class Handler(BaseHTTPRequestHandler):
                 seg = path[len("/api/library/looks/"):].strip("/")
                 if not seg.isdigit():
                     raise ApiError(404, "not_found", "接口不存在")
-                updated = self.server.store.update_look(int(seg), patch)
-                look = updated["look"]
+                look_db_id = int(seg)
+                meta_keys = {
+                    "canonical_key", "brand", "family", "variant", "tags",
+                    "look_type", "description", "source_form", "source_vendor",
+                    "source_author", "source_url", "license", "source_filename",
+                    "source_sha256", "input_chain", "pipeline",
+                }
+                core_patch = {k: v for k, v in patch.items() if k in ("name", "look_id")}
+                meta_patch = {k: v for k, v in patch.items() if k in meta_keys}
+                if core_patch:
+                    updated = self.server.store.update_look(look_db_id, core_patch)
+                    look = updated["look"]
+                    pack = updated["pack"]
+                else:
+                    look = self.server.store.get_look(look_db_id)
+                    pack = self.server.store.get_pack(look["pack_id"])
+                if meta_patch:
+                    self.server.store.set_look_metadata(look_db_id, meta_patch)
+                    look = self.server.store.get_look(look_db_id)
                 keys = ("id", "pack_id", "pack_name", "pack_version", "slot", "look_id",
                         "name", "code", "look_crc", "revision", "grid_enabled", "is_v2",
                         "contrast", "highlights", "shadows", "saturation", "fade",
-                        "strength10")
+                        "strength10", "canonical_key", "brand", "family", "variant",
+                        "family_label", "family_label_zh", "tags", "provenance",
+                        "eval_status", "eval_score", "eval_verdict", "latest_evaluation")
                 return self._json(200, {
                     "ok": True,
                     "look": {k: look.get(k) for k in keys},
-                    "pack": updated["pack"],
+                    "pack": pack,
                 })
             except S.StoreError as exc:
                 msg = str(exc)
@@ -659,8 +704,29 @@ class Handler(BaseHTTPRequestHandler):
         keys = ("id", "pack_id", "pack_name", "pack_version", "slot", "look_id",
                 "name", "code", "look_crc", "revision", "grid_enabled", "is_v2",
                 "contrast", "highlights", "shadows", "saturation", "fade",
-                "strength10")
+                "strength10", "canonical_key", "brand", "family", "variant",
+                "provenance", "tags", "evaluations", "latest_evaluation",
+                "eval_status", "eval_score", "eval_verdict")
         self._json(200, {"ok": True, "look": {k: look.get(k) for k in keys}})
+
+    def _send_eval_asset(self, eval_id: int, rel: str):
+        try:
+            ev = self.server.store.get_evaluation(eval_id)
+        except S.StoreError as exc:
+            raise ApiError(404, "not_found", str(exc)) from exc
+        base = Path(str(ev.get("eval_dir") or ""))
+        if not base.is_dir():
+            raise ApiError(404, "not_found", "评价资产目录不存在")
+        target = (base / unquote(rel)).resolve()
+        try:
+            target.relative_to(base.resolve())
+        except ValueError:
+            raise ApiError(404, "not_found", "评价资产路径不合法") from None
+        if not target.is_file():
+            raise ApiError(404, "not_found", "评价资产不存在")
+        ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        self._send(200, target.read_bytes(), ctype,
+                   {"Cache-Control": "private, max-age=3600, immutable"})
 
     def _build_pack(self):
         body = self._read_body(MAX_JSON_BYTES)

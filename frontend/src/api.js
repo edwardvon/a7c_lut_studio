@@ -252,6 +252,14 @@ export function studioApproveDraft(id, body) {
   })
 }
 
+export function studioEvaluateDraft(id, body) {
+  return apiFetch(`/api/studio/drafts/${encodeURIComponent(id)}/evaluate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body || {}),
+  })
+}
+
 /** 已有 Look 微调接口 */
 export function studioLookFromLibrary(lookId) {
   return apiFetch('/api/studio/looks/from-library', {

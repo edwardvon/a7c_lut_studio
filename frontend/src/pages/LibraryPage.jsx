@@ -755,6 +755,11 @@ export default function LibraryPage() {
                                   <div className="truncate font-mono text-[10.5px] text-faint" title={l.look_id}>
                                     {l.look_id}
                                   </div>
+                                  {l.canonical_key ? (
+                                    <div className="truncate font-mono text-[10px] text-faint/80" title={l.canonical_key}>
+                                      {l.canonical_key}
+                                    </div>
+                                  ) : null}
                                 </div>
                               </div>
                             </td>
@@ -765,7 +770,31 @@ export default function LibraryPage() {
                               <div className="flex flex-wrap gap-1">
                                 {l.is_v2 ? <Badge tone="info">v2</Badge> : <Badge tone="warn">v1 旧版</Badge>}
                                 {l.grid_enabled ? <Badge tone="good">网格</Badge> : null}
+                                {l.eval_status ? (
+                                  <Badge tone={l.eval_status === 'pass'
+                                    ? 'good'
+                                    : l.eval_status === 'fail' ? 'bad'
+                                      : l.eval_status === 'missing' || l.eval_status === 'stale' ? 'default' : 'warn'}>
+                                    {l.eval_status === 'missing' ? '待AI评价'
+                                      : l.eval_status === 'stale' ? '评价过期'
+                                        : `AI ${l.eval_status}`}
+                                  </Badge>
+                                ) : null}
+                                {l.eval_score != null ? (
+                                  <span className="font-mono text-[10.5px] text-dim">{l.eval_score}</span>
+                                ) : null}
                               </div>
+                              {(l.tags || []).length ? (
+                                <div className="mt-1 flex flex-wrap gap-1">
+                                  {(l.tags || []).filter((t) => !['brand', 'family', 'look_type'].includes(t.facet))
+                                    .slice(0, 3).map((t) => (
+                                      <span key={t.id || t.term}
+                                            className="rounded border border-line px-1 py-0.5 text-[10px] text-faint">
+                                        {t.label_zh || t.term}
+                                      </span>
+                                    ))}
+                                </div>
+                              ) : null}
                             </td>
                             <td className="px-4 py-2.5">
                               <div className="flex items-center justify-end gap-1.5">
@@ -835,6 +864,23 @@ export default function LibraryPage() {
                               {l.grid_enabled ? <Badge tone="good">网格</Badge> : null}
                             </div>
                             <div className="truncate font-mono text-[10.5px] text-faint">{l.look_id}</div>
+                            {l.canonical_key ? (
+                              <div className="truncate font-mono text-[10px] text-faint/80">{l.canonical_key}</div>
+                            ) : null}
+                            <div className="mt-1 flex flex-wrap gap-1">
+                              {l.eval_status ? (
+                                <Badge tone={l.eval_status === 'pass'
+                                  ? 'good'
+                                  : l.eval_status === 'fail' ? 'bad'
+                                    : l.eval_status === 'missing' || l.eval_status === 'stale' ? 'default' : 'warn'}>
+                                  {l.eval_status === 'missing' ? '待AI评价'
+                                    : l.eval_status === 'stale' ? '评价过期' : `AI ${l.eval_status}`}
+                                </Badge>
+                              ) : null}
+                              {l.eval_score != null ? (
+                                <span className="font-mono text-[10.5px] text-dim">{l.eval_score}</span>
+                              ) : null}
+                            </div>
                             <div className="mt-1 text-[11px] leading-relaxed text-dim">{fmtAdjustSummary(l)}</div>
                           </div>
                         </div>

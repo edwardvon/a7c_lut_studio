@@ -40,6 +40,8 @@
 - 对比验收：左侧主画布支持原片 / 分屏对比 / 目标参考 / 机内模拟 / 差异 ×4，可切换训练样张或上传本地 RAW / JPG 样张（不修改训练结果）；右侧检视栏提供画面分析（Gamma / RGB 曲线、直方图、CIELAB 色彩分布、矩阵热图）与拟合指标（all / train / dev / test 的 ΔE00、P95、网格门禁等）。
 - 入库以 Look 为单位：第 5 步只需填写 Look 信息并确认入库，无需填写包名；后端自动派生单 Look 机内包名并生成 v2 包写入素材库，已入库后可下载 v2 / v1 兼容包。
 - 从已有 Look 微调（`/studio/look`）：从素材库选 Look 或上传 `.bin`，左侧机内渲染预览（预览样张支持内置 RAW，也可从下拉里导入自己的 `.ARW`；可拖动浮动直方图 / gamma），右侧「调参 / 参考初调」检视面板；满意后进入独立「入库 Look」页面确认入库（不覆盖源 Look）。
+- **自动 AI 评价**：入库页可点击「运行 AI 评价」，用固定评价帧集渲染原图 / 机内 Look（cube 源额外带目标参考），生成联系表与局部放大图，调用 OpenAI 兼容视觉模型 API，按滤镜特征卡对身份还原、肤色、高光、暗部、色相饱和、中性灰、伪影 7 个维度 1–5 分评分；评价结果随 Look 入库写入 `evaluations` 表。评价**仅警告不阻断**，详见 `backend/studio/look_eval.py`。
+- **规范溯源与标签**：每个 Look 入库时统一归一为英文规范键（如 `fujifilm.classic_negative`、`hasselblad.hncs.x2d_100c`、`sony.st`），中文名与常见缩写（如「富士NC / ClassicNeg / NC / 经典负片」）作为别名归并；品牌、族、特征、用途与来源信息分别落入 `taxonomy_terms`、`look_provenance`、`look_tags` 表。未知名称进入 `other.unclassified` 待整理队列。
 - 当前精训入口暂隐藏（管线待优化），快速拟合可直接使用。
 
 ### 相机 · 7790 端口管理 SD 卡上的包
@@ -57,8 +59,9 @@
 ![素材库](docs/screenshots/library.png)
 
 - 拖入或选择多个 `.bin` 批量导入，按 MD5 自动去重；包列表支持按名称、摘要、来源搜索。
-- 包详情展示版本、来源（导入 / 组包生成）、大小、digest、MD5、入库时间，支持下载 `.bin` 与删除。
-- 包内 Look 表格支持按名称 / ID / 短码搜索，展示短码、默认调整参数、v2 / 网格特性。
+- 包详情展示版本、来源（导入 / 组包生成 / 工坊训练）、大小、digest、MD5、入库时间，支持下载 `.bin` 与删除。
+- 包内 Look 表格支持按名称 / ID / 短码搜索，展示短码、规范键、默认调整参数、v2 / 网格特性、溯源标签与 AI 评价徽章（待评价 / pass / warn / fail / 评价过期及分数）。
+- Look 列表接口支持按 `brand`、`family`、`tag`、`eval_status` 过滤：`GET /api/library/looks?family=Classic%20Negative&tag=高反差&eval_status=pass`。规范词表可通过 `GET /api/library/taxonomy?facet=family` 查询。
 - 每个 Look 可一键「预览」跳转到预览工作台，或「加入组包」；也支持整包「全部加入组包」。
 
 ### 组包 · 生成可直接加载的 v2 包
@@ -156,11 +159,17 @@ a7c_lut_studio/
 │  ├─ arw_worker.py        ARW 解码子进程（调用内置解码器，需 rawpy）
 │  ├─ hd_render_worker.py  高清导出子进程（原分辨率分块渲染单 Look PNG）
 │  ├─ studio/              滤镜工坊后端（草稿、导入校验、预览、拟合、Look 微调、入库）
+│  │  ├─ taxonomy.py       规范词表与元信息归一（英文规范键 + 中文别名、标签/特征）
+│  │  └─ look_eval.py      AI 评价渲染包、视觉模型 API 客户端与评分校验
 │  └─ preprocess_builtin.py 内置 RAW 批量预处理脚本
+├─ scripts/
+│  ├─ migrate_look_metadata.py  旧库迁移：创建规范表并回填全部 Look 溯源/标签
+│  └─ lut_batch.py         批量流水线：fit_summary → 评价 → 规范化入库
 ├─ frontend/               React + Vite + Tailwind CSS v4 源码
 ├─ static/                 前端构建产物（npm run build 输出，不入库）
 ├─ assets/                 内置预览 RAW（*.arw）与 previews/ 预处理缓存
 ├─ data/lut_library.db     本地包库（用户数据，不入库）
+├─ data/studio/            本地工坊配置（训练参数、自定义帧、eval_config.json、evaluations/，不入库）
 ├─ docs/screenshots/       界面截图（本说明文档使用）
 ├─ samples/                单测用样例包 sample18.bin
 ├─ tests/                  离线单元测试
@@ -174,6 +183,9 @@ a7c_lut_studio/
 
 - 服务参数：`--host`（默认 `127.0.0.1`）、`--port`（默认 `8765`）、`--db`（默认 `data/lut_library.db`）。
 - 自定义 RAW 样张：微调页「导入自定义 RAW」上传的 `.ARW` 存于 `data/studio/custom_frames/`（环境变量 `LUT_STUDIO_CUSTOM_FRAMES` 可覆盖），会出现在预览样张下拉中供再次切换；不写入相机。
+- AI 评价配置：`data/studio/eval_config.json`（环境变量 `LUT_EVAL_CONFIG` 可覆盖）配置 `base_url`、`model`、`api_key_env`（默认 `LUT_EVAL_API_KEY`）、`prompt_version`、`eval_set_version`、`frame_limit` 等；API Key 只从环境变量读取，不写入仓库。评价渲染包与评分结果存于 `data/studio/evaluations/<subject_sha256>/<run_id>/`，按内容哈希复用，配方变化自动视为过期。
+- 数据库扩展：在原有 `packs` / `looks` 之外新增 `taxonomy_terms`（受控词表）、`look_provenance`（品牌/族/变体/来源/授权/输入链/拟合流水线）、`look_tags`、`evaluations`（模型、提示词/rubric 版本、7 维评分、flags、评价资产与过期校验）。旧库可执行 `python -B scripts/migrate_look_metadata.py` 幂等回填。
+- 批量流水线：`python -B scripts/lut_batch.py --fit-root ../a7c_custom_lut/tmp/train_look` 扫描 `fit_summary.json`，渲染评价包、调用视觉模型并规范化入库；`--render-only` 只渲染不调用 API，`--no-eval` / `--no-import` / `--dry-run` 可按需裁剪步骤，汇总写 `tmp/lut_batch_summary.json`。
 - 浏览器 localStorage：
   - 相机连接信息：`lutpc.cam.ip` / `lutpc.cam.port` / `lutpc.cam.token`
   - 组包清单：`lutstudio.build.cart`
@@ -183,10 +195,10 @@ a7c_lut_studio/
 ## 测试
 
 ```powershell
-python -m unittest tests.test_platform -v
+python -m unittest tests.test_studio tests.test_platform tests.test_m1 tests.test_look_tune tests.test_look_eval_metadata -v
 ```
 
-覆盖包解析 / 短码 / v1 升 v2、SQLite 入库与删除、组包、JPG 渲染与 inverse-ST 还原、多 Look 渲染、HTTP 路由（含 SPA 回退、导入、组包、预览、下载）。测试使用 `tmp/` 下的临时数据库并在结束时清理，不会读写 `data/lut_library.db`。
+覆盖包解析 / 短码 / v1 升 v2、SQLite 入库与删除、组包、JPG 渲染与 inverse-ST 还原、多 Look 渲染、HTTP 路由（含 SPA 回退、导入、组包、预览、下载），以及规范词表别名归一、溯源/标签/评价表写入与过滤、评价渲染包与视觉模型请求构造、草稿评价与规范化入库流程。测试使用 `tmp/` 下的临时数据库并在结束时清理，不会读写 `data/lut_library.db`。
 
 ---
 

@@ -3,6 +3,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom'
 import {
   studioApproveDraft,
   studioCopyDraft,
+  studioEvaluateDraft,
   studioGetDraft,
   studioPatchDraft,
 } from '../api.js'
@@ -50,6 +51,7 @@ export default function LookApprovePage({ onOpenNav } = {}) {
   const [meta, setMeta] = useState({ look_name: '', look_id: '', revision: 1 })
   const [metaError, setMetaError] = useState('')
   const [approving, setApproving] = useState(false)
+  const [evaluating, setEvaluating] = useState(false)
   const [copying, setCopying] = useState(false)
 
   useEffect(() => {
@@ -134,6 +136,21 @@ export default function LookApprovePage({ onOpenNav } = {}) {
       toast.error(e.message || '入库失败')
     } finally {
       setApproving(false)
+    }
+  }
+
+  const handleEvaluate = async () => {
+    if (!draft) return
+    setEvaluating(true)
+    try {
+      const res = await studioEvaluateDraft(draftId, {})
+      setDraft(res.draft)
+      const ev = res.evaluation || {}
+      toast.success(`AI 评价完成：${ev.verdict || '已生成'}${ev.overall_score ? ` · ${ev.overall_score}` : ''}`)
+    } catch (e) {
+      toast.error(e.message || 'AI 评价失败')
+    } finally {
+      setEvaluating(false)
     }
   }
 
@@ -289,6 +306,41 @@ export default function LookApprovePage({ onOpenNav } = {}) {
           ) : (
             <div className="mt-4 space-y-3 border-t border-line pt-4">
               {metaError ? <Notice tone="bad">{metaError}</Notice> : null}
+              <div className="rounded-lg border border-line bg-panel2/50 p-3 text-[12px]">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-medium text-ink">AI 评价</span>
+                  {draft.evaluation ? (
+                    <>
+                      <Badge tone={draft.evaluation.verdict === 'pass'
+                        ? 'good'
+                        : draft.evaluation.verdict === 'fail' ? 'bad' : 'warn'}>
+                        {draft.evaluation.verdict || 'review_required'}
+                      </Badge>
+                      {draft.evaluation.overall_score != null ? (
+                        <span className="font-mono text-dim">{draft.evaluation.overall_score} / 5</span>
+                      ) : null}
+                    </>
+                  ) : (
+                    <Badge tone="warn">未评价</Badge>
+                  )}
+                  <button
+                    type="button"
+                    className="btn ml-auto px-2.5 py-1 text-[12px]"
+                    disabled={evaluating || approving}
+                    onClick={handleEvaluate}
+                  >
+                    {evaluating ? <Spinner className="h-3.5 w-3.5" /> : null}
+                    {evaluating ? '评价中…' : '运行 AI 评价'}
+                  </button>
+                </div>
+                {draft.evaluation?.summary ? (
+                  <div className="mt-1.5 text-dim">{draft.evaluation.summary}</div>
+                ) : null}
+                <div className="mt-1.5 text-[11px] text-faint">
+                  规范键：{draft.meta?.canonical_key || draft.evaluation?.canonical_key || '入库时自动归一'}
+                  （评价仅警告，不阻断入库）
+                </div>
+              </div>
               <button
                 type="button"
                 className="btn-primary w-full justify-center py-2"

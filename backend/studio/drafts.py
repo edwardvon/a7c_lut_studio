@@ -40,6 +40,36 @@ def _default_short_code(look_id: str) -> str:
     return code or "LOOK"
 
 
+_EXTRA_META_KEYS = (
+    "canonical_key", "brand", "family", "variant", "tags", "look_type",
+    "description", "source_form", "source_vendor", "source_author",
+    "source_url", "license", "source_filename", "source_sha256",
+    "input_chain", "pipeline",
+)
+
+
+def _merge_extra_meta(base: dict, raw: dict) -> dict:
+    """校验函数只返回四个核心字段；其余规范化元信息原样保留供入库使用。"""
+    out = dict(base)
+    for key in _EXTRA_META_KEYS:
+        if key not in raw:
+            continue
+        val = raw[key]
+        if key == "tags":
+            if isinstance(val, str):
+                val = [s.strip() for s in val.split(",") if s.strip()]
+            if not isinstance(val, list):
+                val = []
+            out[key] = [str(v).strip() for v in val if str(v).strip()]
+        elif key in ("input_chain", "pipeline"):
+            out[key] = val if isinstance(val, dict) else None
+        elif val is None:
+            continue
+        else:
+            out[key] = str(val).strip()
+    return out
+
+
 class DraftStore:
     def __init__(self, root: str | Path):
         self.root = Path(root)
@@ -296,6 +326,7 @@ class DraftStore:
                 meta["look_name"] = name + suffix
             try:
                 meta = validate_meta(meta, fallback_stem=Path(source.get("filename") or "look").stem)
+                meta = _merge_extra_meta(meta, src.get("meta") or {})
             except ValueError:
                 meta = dict(src.get("meta") or {})
             new_id = uuid.uuid4().hex
@@ -348,6 +379,7 @@ class DraftStore:
                 merged = {**(draft.get("meta") or {}), **raw_meta}
                 stem = Path(source.get("filename") or "look").stem
                 new_meta = validate_meta(merged, fallback_stem=stem)
+                new_meta = _merge_extra_meta(new_meta, merged)
                 for other in self.list_summaries():
                     if other["id"] == draft_id:
                         continue

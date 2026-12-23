@@ -1087,10 +1087,184 @@ class StudioService:
         return {"data": bundle, "filename": f"{safe}_{fmt}.bin", "format": fmt}
 
     # ---------------- 验收入库 ----------------
+    # ---------------- 规范化元信息 / AI 评价 ----------------
+    def _raw_meta_for_draft(self, draft: dict, meta_core: dict, recipe: dict,
+                            extra: dict | None = None) -> dict:
+        raw = dict(draft.get("meta") or {})
+        raw.update({
+            "look_id": meta_core.get("look_id"),
+            "look_name": meta_core.get("look_name"),
+            "revision": meta_core.get("revision", 1),
+        })
+        src = draft.get("source") or {}
+        raw.setdefault("source_filename", src.get("filename"))
+        raw.setdefault("source_sha256", src.get("sha256"))
+        fmt = str(src.get("format") or "").lower()
+        if fmt in ("cube", "dcp"):
+            raw.setdefault("source_form", fmt)
+        elif draft.get("look"):
+            raw.setdefault("source_form", "look_tune")
+        origin = (draft.get("look") or {}).get("origin") or {}
+        for key, val in origin.items():
+            if key in ("filename",) and val:
+                raw.setdefault("source_filename", val)
+            elif key in ("license", "source_url", "author", "source_author") and val:
+                raw.setdefault("source_author" if key == "author" else key, val)
+        res = draft.get("result") or {}
+        if res and not raw.get("pipeline"):
+            raw["pipeline"] = {
+                "tool": "a7c_lut_studio",
+                "mode": res.get("mode") or res.get("mode_label"),
+                "trained_at": res.get("trained_at"),
+            }
+        if extra:
+            for key, val in extra.items():
+                if val is not None:
+                    raw.setdefault(key, val)
+        return raw
+
+    @staticmethod
+    def _attach_norm_meta(meta_info: dict, norm: dict, evaluation: dict | None) -> None:
+        prov = norm.get("provenance") or {}
+        meta_info.update({
+            "canonical_key": norm.get("canonical_key"),
+            "brand": norm.get("brand"),
+            "family": norm.get("family"),
+            "variant": norm.get("variant"),
+            "tags": norm.get("tags") or [],
+            "look_type": norm.get("look_type") or "",
+            "description": norm.get("description") or "",
+            "source_form": prov.get("source_form") or "",
+            "source_vendor": prov.get("source_vendor") or "",
+            "source_author": prov.get("source_author") or "",
+            "source_url": prov.get("source_url") or "",
+            "license": prov.get("license") or "",
+            "source_filename": prov.get("source_filename") or "",
+            "source_sha256": prov.get("source_sha256") or "",
+            "input_chain": prov.get("input_chain"),
+            "pipeline": prov.get("pipeline"),
+        })
+        if evaluation:
+            meta_info["evaluation"] = evaluation
+            meta_info["eval_summary"] = {
+                "verdict": evaluation.get("verdict"),
+                "overall_score": evaluation.get("overall_score"),
+                "model": evaluation.get("model"),
+                "eval_dir": evaluation.get("eval_dir"),
+            }
+
+    def _normalized_meta(self, raw: dict, meta_core: dict, recipe: dict) -> dict:
+        from . import taxonomy as TAX
+        terms = None
+        if self.store is not None:
+            try:
+                terms = self.store.list_taxonomy()
+            except Exception:
+                terms = None
+        norm = TAX.normalize_record(
+            raw, {"id": meta_core.get("look_id"), "name": meta_core.get("look_name"),
+                  "recipe": recipe}, terms=terms)
+        return norm
+
+    @staticmethod
+    def _pick_evaluation(draft: dict, body: dict, subject_sha: str,
+                         folder: Path | None = None) -> dict | None:
+        from . import look_eval as EV
+        cands = []
+        if isinstance(body, dict) and isinstance(body.get("evaluation"), dict):
+            cands.append(body["evaluation"])
+        if isinstance(draft.get("evaluation"), dict):
+            cands.append(draft["evaluation"])
+        if folder is not None:
+            for rel in ("evaluations/latest.json",):
+                p = folder / rel
+                if p.is_file():
+                    try:
+                        cands.append(json.loads(p.read_text("utf-8")))
+                    except (OSError, json.JSONDecodeError):
+                        pass
+        for rec in cands:
+            sha = str(rec.get("subject_sha256") or "")
+            if sha and sha == subject_sha:
+                return rec
+        try:
+            hit = EV.load_latest_eval(EV.eval_root(), subject_sha)
+        except Exception:
+            hit = None
+        if hit:
+            return hit
+        for rec in cands:
+            if not rec.get("subject_sha256"):
+                rec = dict(rec)
+                rec["subject_sha256"] = subject_sha
+                return rec
+        return None
+
+    def evaluate_draft(self, draft_id: str, body: dict) -> dict:
+        """对草稿当前配方渲染评价包并调用视觉模型（不写相机）。"""
+        from . import look_eval as EV
+        from . import look_edit as LE
+        from . import training as T
+        draft = self.get_draft(draft_id)
+        body = body if isinstance(body, dict) else {}
+        try:
+            folder = self.drafts.draft_dir(draft_id)
+        except DraftNotFound as exc:
+            raise StudioError(404, "not_found", str(exc)) from exc
+        meta_core = draft.get("meta") or {}
+        try:
+            meta_core = C.validate_meta(
+                meta_core,
+                fallback_stem=Path((draft.get("source") or {}).get("filename") or "look").stem)
+        except ValueError as exc:
+            raise StudioError(400, "bad_meta", f"滤镜信息不合法：{exc}") from exc
+        source = draft.get("source") or {}
+        fmt = str(source.get("format") or "").lower()
+        if fmt == "look":
+            look = draft.get("look") or {}
+            try:
+                recipe = LE.bake_result(look.get("base"), look.get("controls"), meta_core)["recipe"]
+            except ValueError as exc:
+                raise StudioError(400, "bad_look", f"Look 参数不合法：{exc}") from exc
+            source_path = None
+            input_domain = "display"
+        else:
+            rp = folder / "result" / "result.json"
+            if not rp.is_file():
+                raise StudioError(409, "no_result", "尚无训练结果，无法评价")
+            result = _read_json(rp) or {}
+            params_out = result.get("params_out")
+            if not isinstance(params_out, dict):
+                raise StudioError(422, "bad_result", "训练结果缺少配方参数")
+            try:
+                recipe, _bundle = T.build_single_pack(params_out, meta_core, version=2)
+            except Exception as exc:
+                raise StudioError(422, "bad_result", f"生成配方失败：{exc}") from exc
+            source_path = folder / (source.get("stored_name") or f"source.{fmt}")
+            input_domain = str(draft.get("input_domain") or "display")
+        raw = self._raw_meta_for_draft(draft, meta_core, recipe)
+        cfg = EV.load_eval_config(body.get("config") if isinstance(body.get("config"), str) else None)
+        if isinstance(body.get("config"), dict):
+            cfg.update(body["config"])
+        try:
+            record = EV.evaluate_recipe(
+                recipe, look_id=meta_core["look_id"], look_name=meta_core["look_name"],
+                meta=raw, source_path=str(source_path) if source_path and source_path.is_file() else None,
+                input_domain=input_domain, config=cfg,
+                out_root=body.get("out_root"), render_only=bool(body.get("render_only")))
+        except EV.EvaluationError as exc:
+            raise StudioError(422, "eval_failed", str(exc)) from exc
+        self.drafts.set_fields(draft_id, evaluation=record)
+        return {"evaluation": record, "draft": self.get_draft(draft_id)}
+
     def _approve_look_draft(self, draft: dict, draft_id: str, body: dict) -> dict:
         from . import look_edit as LE
         look = draft.get("look") or {}
         meta = draft.get("meta") or {}
+        try:
+            folder = self.drafts.draft_dir(draft_id)
+        except DraftNotFound:
+            folder = None
         try:
             meta = C.validate_meta(
                 meta, fallback_stem=Path((draft.get("source") or {}).get("filename") or "look").stem)
@@ -1184,6 +1358,11 @@ class StudioService:
             "look_source": origin,
             "approved_at": approved_at,
         }
+        subject_sha = LE.recipe_sha256(recipe)
+        evaluation = self._pick_evaluation(draft, body, subject_sha, folder)
+        raw_meta = self._raw_meta_for_draft(draft, meta, recipe, origin)
+        norm = self._normalized_meta(raw_meta, meta, recipe)
+        self._attach_norm_meta(meta_info, norm, evaluation)
         try:
             imported = self.store.import_pack(
                 bundle, pack_name + ".bin", source="studio", meta=meta_info)
@@ -1249,7 +1428,7 @@ class StudioService:
                 409, "quality_gate",
                 f"质量门禁未通过：{detail}。如确认仍要入库，请勾选强制入库后重试")
         try:
-            _recipe, bundle = T.build_single_pack(params_out, meta, version=2)
+            recipe, bundle = T.build_single_pack(params_out, meta, version=2)
         except ValueError as exc:
             raise StudioError(422, "bad_pack", f"生成入库包失败：{exc}") from exc
 
@@ -1311,6 +1490,12 @@ class StudioService:
             },
             "approved_at": approved_at,
         }
+        from . import look_edit as LE
+        subject_sha = LE.recipe_sha256(recipe)
+        evaluation = self._pick_evaluation(draft, body, subject_sha, folder)
+        raw_meta = self._raw_meta_for_draft(draft, meta, recipe)
+        norm = self._normalized_meta(raw_meta, meta, recipe)
+        self._attach_norm_meta(meta_info, norm, evaluation)
         try:
             imported = self.store.import_pack(
                 bundle, pack_name + ".bin", source="studio", meta=meta_info)
