@@ -25,6 +25,7 @@ import {
 } from '../components/ui.jsx'
 import {
   IconAlert,
+  IconDownload,
   IconEye,
   IconEyeOff,
   IconImage,
@@ -66,6 +67,7 @@ export default function PreviewPage() {
   const [builtins, setBuiltins] = useState([])
   const [defaultLoading, setDefaultLoading] = useState(false)
   const [rendering, setRendering] = useState(false)
+  const [hdRenderingId, setHdRenderingId] = useState(null)
   const [renderError, setRenderError] = useState('')
   const [lastRenderedKey, setLastRenderedKey] = useState('')
   const [lightbox, setLightbox] = useState(-1)
@@ -146,6 +148,7 @@ export default function PreviewPage() {
     setOriginalResult(null)
     setOriginalLoading(false)
     setRendering(false)
+    setHdRenderingId(null)
     setLastRenderedKey('')
     setRenderError('')
     setShowDiff(false)
@@ -176,6 +179,7 @@ export default function PreviewPage() {
     setOriginalLoading(false)
     setResult(null)
     setRendering(false)
+    setHdRenderingId(null)
     setLastRenderedKey('')
     setRenderError('')
     setShowDiff(false)
@@ -252,6 +256,7 @@ export default function PreviewPage() {
     setShowDiff(false)
     setLightbox(-1)
     setRendering(false)
+    setHdRenderingId(null)
     seqRef.current += 1
     if (fileInputRef.current) fileInputRef.current.value = ''
   }
@@ -301,6 +306,61 @@ export default function PreviewPage() {
       setLastRenderedKey('')
     } finally {
       if (seq === seqRef.current) setRendering(false)
+    }
+  }
+
+  const doHdRender = async (look, adjust) => {
+    if (!image || !look || hdRenderingId !== null) return
+    const qs = new URLSearchParams()
+    qs.set('look', String(look.id))
+    qs.set('name', image.name)
+    if (image.isBuiltin) {
+      qs.set('source', 'builtin')
+      qs.set('builtin', image.builtinId)
+    }
+    for (const key of ['contrast', 'highlights', 'shadows', 'saturation', 'fade', 'strength10']) {
+      if (adjust?.[key] !== null && adjust?.[key] !== undefined) {
+        qs.set(key, String(adjust[key]))
+      }
+    }
+    setHdRenderingId(look.id)
+    try {
+      const resp = await fetch(`/api/render/hd?${qs.toString()}`, {
+        method: 'POST',
+        cache: 'no-store',
+        ...(image.isBuiltin
+          ? {}
+          : { headers: { 'Content-Type': 'application/octet-stream' }, body: image.file }),
+      })
+      if (!resp.ok) {
+        let message = `高清渲染失败 (${resp.status})`
+        try {
+          const data = await resp.json()
+          if (data?.message) message = data.message
+        } catch {
+          // 保留状态码提示
+        }
+        throw new Error(message)
+      }
+      const blob = await resp.blob()
+      const width = resp.headers.get('X-Image-Width') || ''
+      const height = resp.headers.get('X-Image-Height') || ''
+      const stem = (image.name || 'image').replace(/\.[^.]+$/, '') || 'image'
+      const safeCode = String(look.code || 'look').replace(/[\\/:*?"<>|]/g, '_')
+      const filename = `${stem}_${safeCode}_HD.png`
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = filename
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      setTimeout(() => URL.revokeObjectURL(url), 5000)
+      toast.success(width && height ? `高清图已导出：${width}×${height}` : '高清图已导出')
+    } catch (e) {
+      toast.error(e.message || '高清渲染失败')
+    } finally {
+      setHdRenderingId((cur) => (cur === look.id ? null : cur))
     }
   }
 
@@ -414,6 +474,9 @@ export default function PreviewPage() {
           title: it.look.name,
           subtitle: it.look.pack_name,
           lightboxIndex: 1 + i,
+          onHd: () => doHdRender(it.look, it.adjust),
+          hdBusy: hdRenderingId === it.look.id,
+          hdLocked: hdRenderingId !== null && hdRenderingId !== it.look.id,
         })
       })
     }
@@ -920,12 +983,12 @@ export default function PreviewPage() {
 
 function Tile({ tile, onOpen }) {
   return (
-    <button
-      type="button"
-      onClick={onOpen}
-      className="group flex flex-col overflow-hidden rounded-lg border border-line bg-bg text-left transition-all hover:border-accent/55 hover:shadow-lg hover:shadow-black/40"
-    >
-      <div className="relative flex aspect-[4/3] w-full items-center justify-center bg-black/55 bg-checker">
+    <div className="group flex flex-col overflow-hidden rounded-lg border border-line bg-bg transition-all hover:border-accent/55 hover:shadow-lg hover:shadow-black/40">
+      <button
+        type="button"
+        onClick={onOpen}
+        className="relative flex aspect-[4/3] w-full items-center justify-center bg-black/55 bg-checker text-left"
+      >
         <img
           src={tile.src}
           alt={tile.title}
@@ -945,27 +1008,54 @@ function Tile({ tile, onOpen }) {
         <span className="absolute top-2 right-2 rounded-md border border-white/12 bg-black/55 p-1.5 text-ink opacity-0 backdrop-blur transition-opacity group-hover:opacity-100">
           <IconMaximize className="h-3.5 w-3.5" />
         </span>
-      </div>
+      </button>
       <div className="flex h-[54px] shrink-0 items-center gap-2 border-t border-line px-3">
-        <span
-          className={cn(
-            'shrink-0 rounded-md border px-1.5 py-0.5 font-mono text-[10.5px] font-semibold',
-            tile.tagTone === 'accent'
-              ? 'border-accent/35 bg-accent/12 text-accent'
-              : 'border-line2 bg-panel2 text-dim',
-          )}
+        <button
+          type="button"
+          onClick={onOpen}
+          className="flex min-w-0 flex-1 items-center gap-2 text-left"
         >
-          {tile.tag}
-        </span>
-        <span className="min-w-0 flex-1">
-          <span className="block truncate text-[12.5px] font-medium text-ink" title={tile.title}>
-            {tile.title}
+          <span
+            className={cn(
+              'shrink-0 rounded-md border px-1.5 py-0.5 font-mono text-[10.5px] font-semibold',
+              tile.tagTone === 'accent'
+                ? 'border-accent/35 bg-accent/12 text-accent'
+                : 'border-line2 bg-panel2 text-dim',
+            )}
+          >
+            {tile.tag}
           </span>
-          <span className="block truncate text-[10.5px] text-faint" title={tile.subtitle}>
-            {tile.subtitle}
+          <span className="min-w-0 flex-1">
+            <span className="block truncate text-[12.5px] font-medium text-ink" title={tile.title}>
+              {tile.title}
+            </span>
+            <span className="block truncate text-[10.5px] text-faint" title={tile.subtitle}>
+              {tile.subtitle}
+            </span>
           </span>
-        </span>
+        </button>
+        {tile.onHd ? (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation()
+              tile.onHd()
+            }}
+            disabled={tile.hdBusy || tile.hdLocked}
+            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-line2 bg-panel2 px-2 py-1 text-[11px] font-medium text-dim transition-colors hover:border-accent/50 hover:bg-accent/12 hover:text-accent disabled:cursor-not-allowed disabled:opacity-55"
+            title={
+              tile.hdBusy
+                ? '正在按原分辨率渲染…'
+                : tile.hdLocked
+                  ? '正在导出其他 Look，请稍候'
+                  : '按当前卡片效果原分辨率导出 PNG（约 20–30 秒）'
+            }
+          >
+            {tile.hdBusy ? <Spinner className="h-3 w-3" /> : <IconDownload className="h-3 w-3" />}
+            {tile.hdBusy ? '渲染中' : '高清'}
+          </button>
+        ) : null}
       </div>
-    </button>
+    </div>
   )
 }

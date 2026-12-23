@@ -6,6 +6,7 @@ import {
   studioCopyDraft,
   studioDeleteDraft,
   studioGetDraft,
+  studioImportFrame,
   studioImportLookBundle,
   studioInspectLookBundle,
   studioListDrafts,
@@ -769,6 +770,8 @@ function LookTuneWorkspace({ draftId, onOpenNav }) {
   const scopePanelRef = useRef(null)
   const previewStageRef = useRef(null)
   const refInputRef = useRef(null)
+  const frameInputRef = useRef(null)
+  const [importingFrame, setImportingFrame] = useState(false)
   const [viewMode, setViewMode] = useState('split')
   const [saveState, setSaveState] = useState('idle')
   const [saveError, setSaveError] = useState('')
@@ -1005,6 +1008,36 @@ function LookTuneWorkspace({ draftId, onOpenNav }) {
     queueFinalPreview(controlsRef.current, imageRef.current)
   }
 
+  const handleFrameImport = async (e) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file || importingFrame) return
+    if (!/\.arw$/i.test(file.name || '')) {
+      toast.error('自定义样张仅支持 .ARW 文件')
+      return
+    }
+    if (file.size > 128 * 1024 * 1024) {
+      toast.error('RAW 文件不能超过 128 MB')
+      return
+    }
+    setImportingFrame(true)
+    try {
+      const res = await studioImportFrame(file)
+      const conf = await studioConfig()
+      setCfg(conf)
+      const frameId = res?.frame?.id || `custom:${file.name}`
+      setBuiltinId(frameId)
+      imageRef.current = imageForId(frameId)
+      queueFastPreview(controlsRef.current, imageRef.current)
+      queueFinalPreview(controlsRef.current, imageRef.current)
+      toast.success(res?.duplicate ? '该 RAW 已在样张列表中，已切换' : '已导入自定义 RAW 样张')
+    } catch (err) {
+      toast.error(err.message || '导入 RAW 失败')
+    } finally {
+      setImportingFrame(false)
+    }
+  }
+
   const patchAdj = (patch) => {
     const cur = controlsRef.current
     if (!cur || locked) return
@@ -1234,6 +1267,15 @@ function LookTuneWorkspace({ draftId, onOpenNav }) {
                   currentId={currentBuiltin?.id || builtinId}
                   loading={false}
                   onSelect={handleSelectImage}
+                  onImport={() => frameInputRef.current?.click()}
+                  importing={importingFrame}
+                />
+                <input
+                  ref={frameInputRef}
+                  type="file"
+                  accept=".arw,image/x-sony-arw"
+                  className="hidden"
+                  onChange={handleFrameImport}
                 />
                 <div className="flex items-center gap-0.5 rounded-lg border border-line bg-bg/50 p-0.5">
                   {VIEW_MODES.map((m) => (

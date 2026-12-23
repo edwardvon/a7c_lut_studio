@@ -32,13 +32,14 @@
 - 差异图默认隐藏；「专注模式」可折叠右侧面板，把空间留给画面。
 - 点击任意画面进入灯箱，用 `←` `→` 切换原图、各 Look 渲染图与差异图。
 - 选图、选 Look、改参数后仅提示「有未应用的更改」，点击「渲染预览」才执行渲染。
+- 每个 Look 预览卡片右下角有「高清」按钮：按该卡片当前效果原分辨率渲染并下载 PNG（ARW 用全分辨率相机线性域解码，JPG / PNG 保持原始像素尺寸；24MP RAW 约需 20–30 秒）。
 
 ### 滤镜工坊 · 把 `.cube` / `.dcp` 加工成机内 Look
 
 - 五步草稿流程：导入校验 → 预览微调 → 训练拟合 → 对比验收 → 入库；草稿保存在 `data/drafts/`，未入库不进入素材库。
 - 对比验收：左侧主画布支持原片 / 分屏对比 / 目标参考 / 机内模拟 / 差异 ×4，可切换训练样张或上传本地 RAW / JPG 样张（不修改训练结果）；右侧检视栏提供画面分析（Gamma / RGB 曲线、直方图、CIELAB 色彩分布、矩阵热图）与拟合指标（all / train / dev / test 的 ΔE00、P95、网格门禁等）。
 - 入库以 Look 为单位：第 5 步只需填写 Look 信息并确认入库，无需填写包名；后端自动派生单 Look 机内包名并生成 v2 包写入素材库，已入库后可下载 v2 / v1 兼容包。
-- 从已有 Look 微调（`/studio/look`）：从素材库选 Look 或上传 `.bin`，左侧机内渲染预览（可拖动浮动直方图 / gamma），右侧「调参 / 参考初调」检视面板；满意后进入独立「入库 Look」页面确认入库（不覆盖源 Look）。
+- 从已有 Look 微调（`/studio/look`）：从素材库选 Look 或上传 `.bin`，左侧机内渲染预览（预览样张支持内置 RAW，也可从下拉里导入自己的 `.ARW`；可拖动浮动直方图 / gamma），右侧「调参 / 参考初调」检视面板；满意后进入独立「入库 Look」页面确认入库（不覆盖源 Look）。
 - 当前精训入口暂隐藏（管线待优化），快速拟合可直接使用。
 
 ### 相机 · 7790 端口管理 SD 卡上的包
@@ -116,6 +117,8 @@ python backend/server.py --host 127.0.0.1 --port 8765
 
 之后统一走：`matrix/1024` → `gamma96`（与 STOCK_GAMMA 按强度混合，再叠加 contrast / highlights / shadows / fade 的 tone10）→ 8 项 coef 色度 → 405 网格（5×9×9 非线性色度压扩）。单次多 Look 渲染在服务端串行执行，避免并发渲染峰值占用过高。
 
+**高清导出（原分辨率）**：`POST /api/render/hd?look=<id>` 只接受单个 Look，由 `hd_render_worker.py` 按原分辨率分块渲染并返回 PNG 附件（响应头带 `X-Image-Width` / `X-Image-Height`）。ARW 走 `arw_decode.decode_camera_linear_hd()` 的全分辨率相机线性域解码 + 双线性去马赛克；JPG / PNG 保持原始像素尺寸（按 EXIF 方向校正）。24MP RAW 约需 20–30 秒；输出尺寸与预览卡片一致（例如内置 `iso100.arw` 为 `6012×4016`）。
+
 **ARW 解码环境（可选）**：ARW 预览只依赖一个带 `rawpy` 的 Python 环境（解码逻辑内置在 `backend/arw_decode.py`，不依赖外部项目），依赖见 `requirements-arw.txt`：
 
 ```powershell
@@ -149,8 +152,9 @@ a7c_lut_studio/
 │  ├─ look_schema.py       recipe schema 校验与二进制打包
 │  ├─ grid_perm.py         405 网格置换表
 │  ├─ render.py            Look 渲染管线（inverse-ST / camera-linear / 缓存复用）
-│  ├─ arw_decode.py        内置 A7C ARW 相机线性域解码（SR2 标签、白平衡、块平均）
+│  ├─ arw_decode.py        内置 A7C ARW 相机线性域解码（SR2 标签、白平衡、块平均 / 全分辨率去马赛克）
 │  ├─ arw_worker.py        ARW 解码子进程（调用内置解码器，需 rawpy）
+│  ├─ hd_render_worker.py  高清导出子进程（原分辨率分块渲染单 Look PNG）
 │  ├─ studio/              滤镜工坊后端（草稿、导入校验、预览、拟合、Look 微调、入库）
 │  └─ preprocess_builtin.py 内置 RAW 批量预处理脚本
 ├─ frontend/               React + Vite + Tailwind CSS v4 源码
@@ -169,6 +173,7 @@ a7c_lut_studio/
 ## 配置与数据
 
 - 服务参数：`--host`（默认 `127.0.0.1`）、`--port`（默认 `8765`）、`--db`（默认 `data/lut_library.db`）。
+- 自定义 RAW 样张：微调页「导入自定义 RAW」上传的 `.ARW` 存于 `data/studio/custom_frames/`（环境变量 `LUT_STUDIO_CUSTOM_FRAMES` 可覆盖），会出现在预览样张下拉中供再次切换；不写入相机。
 - 浏览器 localStorage：
   - 相机连接信息：`lutpc.cam.ip` / `lutpc.cam.port` / `lutpc.cam.token`
   - 组包清单：`lutstudio.build.cart`

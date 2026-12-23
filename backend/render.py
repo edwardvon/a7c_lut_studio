@@ -13,6 +13,7 @@ contrast/highlights/shadows/fade 的 tone10）→ 8 项 coef 色度 → 405 网�
 from __future__ import annotations
 
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -517,6 +518,74 @@ def render_image_multi(image_bytes: bytes, looks: list[dict],
         "before_png": _png_bytes(before),
         "items": items,
     }
+
+
+def render_hd_png(image_bytes: bytes, look: dict, overrides: dict | None = None,
+                  name: str = "", timeout: int = 300) -> dict:
+    """按原分辨率渲染单个 Look，返回 PNG 字节与宽高。"""
+    is_arw = str(name or "").strip().lower().endswith(".arw")
+    worker = Path(__file__).with_name("hd_render_worker.py")
+    tmp_root = REPO_ROOT / "tmp"
+    try:
+        tmp_root.mkdir(parents=True, exist_ok=True)
+    except Exception as exc:
+        raise RenderError(f"无法创建临时目录: {exc}") from exc
+    workdir = Path(tempfile.mkdtemp(prefix="lut_hd_", dir=str(tmp_root)))
+    inp = workdir / ("input.ARW" if is_arw else "input.img")
+    out_png = workdir / "output.png"
+    look_json = workdir / "look.json"
+    overrides_json = workdir / "overrides.json"
+    try:
+        inp.write_bytes(image_bytes)
+        look_payload = {
+            k: look.get(k) for k in (
+                "matrix", "gamma96", "model_coef8", "grid_enabled", "grid",
+                "contrast", "highlights", "shadows", "saturation", "fade", "strength10",
+            )
+        }
+        look_json.write_text(json.dumps(look_payload, ensure_ascii=False), encoding="utf-8")
+        overrides_json.write_text(json.dumps(overrides or {}, ensure_ascii=False), encoding="utf-8")
+
+        cands = _arw_python_candidates()
+        if not is_arw:
+            # 非 ARW 不依赖 rawpy，优先用当前解释器
+            seen = {str(Path(sys.executable).resolve()).lower()}
+            cands = [Path(sys.executable)] + [
+                p for p in cands if str(p.resolve()).lower() not in seen
+            ]
+        last_err = ""
+        for py in cands:
+            try:
+                cmd = [
+                    str(py), str(worker), str(inp), str(out_png),
+                    str(look_json), str(overrides_json), "1" if is_arw else "0",
+                ]
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                last_err = f"{py}: 渲染超时"
+                continue
+            except Exception as exc:
+                last_err = f"{py}: {exc}"
+                continue
+            if proc.returncode == 0 and out_png.exists():
+                data = out_png.read_bytes()
+                try:
+                    with Image.open(io.BytesIO(data)) as im:
+                        w, h = im.size
+                except Exception as exc:
+                    last_err = f"{py}: 输出图片无法解析 {exc}"
+                    continue
+                return {"png": data, "width": w, "height": h}
+            detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+            last_err = (detail[-1] if detail else f"{py}: worker 退出码 {proc.returncode}")
+        msg = "高清渲染失败"
+        if last_err:
+            msg += f"：{last_err}"
+        if is_arw:
+            raise ArwUnavailable(msg + "（ARW 高清渲染需要带 rawpy 的 Python 环境）")
+        raise RenderError(msg)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
 
 
 def _load_or_decode_arw(image_bytes: bytes, cache_path: Path | None,

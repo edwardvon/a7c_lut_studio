@@ -318,6 +318,104 @@ def decode_camera_linear(path: str | Path, scale: int = 4) -> np.ndarray:
     return _block_average(cfa, scale) - 0.5
 
 
+def _avg_h_right(sub):
+    """偶数行 R 格点 → 奇数行（横向相邻格点平均，右边界复制）。"""
+    p = np.concatenate([sub, sub[:, -1:]], axis=1)
+    return (p[:, :-1] + p[:, 1:]) * np.float32(0.5)
+
+
+def _avg_h_left(sub):
+    p = np.concatenate([sub[:, :1], sub], axis=1)
+    return (p[:, :-1] + p[:, 1:]) * np.float32(0.5)
+
+
+def _avg_v_down(sub):
+    p = np.concatenate([sub, sub[-1:, :]], axis=0)
+    return (p[:-1, :] + p[1:, :]) * np.float32(0.5)
+
+
+def _avg_v_up(sub):
+    p = np.concatenate([sub[:1, :], sub], axis=0)
+    return (p[:-1, :] + p[1:, :]) * np.float32(0.5)
+
+
+def _avg_diag_down_right(sub):
+    p = np.concatenate([sub, sub[-1:, :]], axis=0)
+    p = np.concatenate([p, p[:, -1:]], axis=1)
+    return (p[:-1, :-1] + p[:-1, 1:] + p[1:, :-1] + p[1:, 1:]) * np.float32(0.25)
+
+
+def _avg_diag_up_left(sub):
+    p = np.concatenate([sub[:1, :], sub], axis=0)
+    p = np.concatenate([p[:, :1], p], axis=1)
+    return (p[:-1, :-1] + p[:-1, 1:] + p[1:, :-1] + p[1:, 1:]) * np.float32(0.25)
+
+
+def _demosaic_rggb(cfa: np.ndarray) -> np.ndarray:
+    """RGGB CFA → 全分辨率相机线性 RGB（float32，14-bit 标度，双线性插值）。"""
+    h, w = cfa.shape
+    h -= h & 1
+    w -= w & 1
+    cfa = cfa[:h, :w]
+    r00 = cfa[0::2, 0::2]
+    g01 = cfa[0::2, 1::2]
+    g10 = cfa[1::2, 0::2]
+    b11 = cfa[1::2, 1::2]
+
+    out = np.empty((h, w, 3), dtype=np.float32)
+    # R（R 格点在偶数行/偶数列）
+    out[0::2, 0::2, 0] = r00
+    out[0::2, 1::2, 0] = _avg_h_right(r00)
+    out[1::2, 0::2, 0] = _avg_v_down(r00)
+    out[1::2, 1::2, 0] = _avg_diag_down_right(r00)
+    # B（B 格点在奇数行/奇数列）
+    out[1::2, 1::2, 2] = b11
+    out[0::2, 1::2, 2] = _avg_v_up(b11)
+    out[1::2, 0::2, 2] = _avg_h_left(b11)
+    out[0::2, 0::2, 2] = _avg_diag_up_left(b11)
+    # G（G 格点在偶数行/奇数列与奇数行/偶数列）
+    out[0::2, 1::2, 1] = g01
+    out[1::2, 0::2, 1] = g10
+    g_left = np.concatenate([g01[:, :1], g01[:, :-1]], axis=1)
+    g_up = np.concatenate([g10[:1, :], g10[:-1, :]], axis=0)
+    out[0::2, 0::2, 1] = (g_left + g01 + g_up + g10) * np.float32(0.25)
+    g_right = np.concatenate([g10[:, 1:], g10[:, -1:]], axis=1)
+    g_down = np.concatenate([g01[1:, :], g01[-1:, :]], axis=0)
+    out[1::2, 1::2, 1] = (g10 + g_right + g01 + g_down) * np.float32(0.25)
+    return out
+
+
+def decode_camera_linear_hd(path: str | Path) -> tuple[np.ndarray, int]:
+    """全分辨率 ARW 解码：返回 (相机线性 RGB float32 14-bit 标度, LibRaw flip)。"""
+    import rawpy
+
+    path = Path(path)
+    tags = _arw_tags(path)
+    st = _read_develop_settings(path)
+    black = _ints(tags["0x7310"])
+    levels = _ints(tags["0x7313"])
+    k7809 = int(tags.get("0x7809", 256))
+    s7311 = int(tags["0x7311"])
+    gains = _wb_gains(
+        levels, tags, k7809,
+        mode=int(st.get(WB_MODE, 1)),
+        temperature=int(st.get(WB_TEMPERATURE, 6000)),
+        tint=int(st.get(WB_TINT, 0)),
+        exposure=int(st.get(EXPOSURE, 0)),
+        rb_factor=int(st.get(RB_FACTOR, 0)),
+    )
+    with rawpy.imread(str(path)) as r:
+        if r.raw_pattern.tolist() != [[0, 1], [3, 2]] or r.color_desc != b"RGBG":
+            raise ValueError("仅支持 RGGB（RGBG）CFA 排布的索尼 ARW")
+        flip = int(r.sizes.flip)
+        raw = r.raw_image_visible[
+            CROP_TOP:CROP_TOP + CROP_HEIGHT,
+            CROP_LEFT:CROP_LEFT + CROP_WIDTH,
+        ]
+        cfa = _itp_scale(np.asarray(raw), black, gains, s7311)
+    return _demosaic_rggb(cfa), flip
+
+
 def orientation_flip(path: str | Path) -> int:
     import rawpy
     with rawpy.imread(str(path)) as r:

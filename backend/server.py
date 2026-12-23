@@ -404,6 +404,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._build_pack()
         if path == "/api/render/preview":
             return self._render_preview(parts.query)
+        if path == "/api/render/hd":
+            return self._render_hd(parts.query)
         if path == "/api/render/original":
             return self._render_original(parts.query)
         if path == "/api/studio/import":
@@ -862,6 +864,58 @@ class Handler(BaseHTTPRequestHandler):
                 "diff": first["urls"]["diff"],
             },
             "items": items_payload,
+        })
+
+    def _render_hd(self, query: str):
+        q = parse_qs(query)
+        looks = self._parse_render_looks(q)
+        if len(looks) != 1:
+            raise ApiError(400, "bad_request", "高清导出一次仅支持 1 个 Look")
+        look = looks[0]
+        overrides = {}
+        for key in ("contrast", "highlights", "shadows", "saturation", "fade", "strength10"):
+            if key in q and q[key][0] != "":
+                try:
+                    overrides[key] = int(q[key][0])
+                except ValueError as exc:
+                    raise ApiError(400, "bad_request", f"{key} 必须是整数") from exc
+        raw_name = q.get("name", [""])[0].strip()
+        source = q.get("source", [""])[0].strip()
+        builtin_id = q.get("builtin", [""])[0].strip()
+        if source in ("builtin", "default"):
+            if source == "default" and not builtin_id:
+                bpath = _default_builtin_path()
+                if bpath is None:
+                    raise ApiError(404, "not_found", "未找到内置预览图")
+            else:
+                bpath = _resolve_builtin(builtin_id)
+            raw_name = raw_name or bpath.name
+            if self.headers.get("Content-Length"):
+                self._read_body(0)
+            data = bpath.read_bytes()
+        else:
+            is_arw = raw_name.lower().endswith(".arw")
+            data = self._read_body(MAX_ARW_BYTES if is_arw else MAX_IMAGE_BYTES)
+            if not data:
+                raise ApiError(400, "bad_request", "缺少图片数据")
+        try:
+            with _render_lock:
+                result = R.render_hd_png(data, look, overrides, name=raw_name)
+        except R.ArwUnavailable as exc:
+            raise ApiError(503, "arw_unavailable", str(exc)) from exc
+        except R.RenderError as exc:
+            raise ApiError(422, "bad_image", str(exc)) from exc
+        stem = "".join(c for c in Path(raw_name).stem if c not in '\\/:*?"<>|\r\n') or "image"
+        code = str(look.get("code") or "look")
+        code = "".join(c for c in code if c not in '\\/:*?"<>|\r\n') or "look"
+        filename = f"{stem}_{code}_HD.png"
+        ascii_name = filename.encode("ascii", "ignore").decode() or "render_HD.png"
+        disposition = (f'attachment; filename="{ascii_name}"; '
+                       f"filename*=UTF-8''{quote(filename)}")
+        self._send(200, result["png"], "image/png", {
+            "Content-Disposition": disposition,
+            "X-Image-Width": str(result["width"]),
+            "X-Image-Height": str(result["height"]),
         })
 
     def _serve_render_result(self, entry_id: str, rest: str):
