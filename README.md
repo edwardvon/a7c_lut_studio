@@ -13,7 +13,7 @@
 ## 为什么用它
 
 - **所见即所得**：同一张照片最多并排对比 6 个 Look，原图与渲染图放在同一张卡片里等高排布，差异图一键展开。
-- **贴近机身的输入域**：ARW 走 `rawpy` + 本机配置的上游解码模块进入相机线性域；JPG / PNG 走 inverse-ST 近似入口，不用凭感觉猜颜色。
+- **贴近机身的输入域**：ARW 由内置 A7C 解码器（`rawpy` + Sony SR2 标签解析）进入相机线性域；JPG / PNG 走 inverse-ST 近似入口，不用凭感觉猜颜色。
 - **手动渲染，结果可控**：调整参数或增删 Look 不会偷偷刷新，点「渲染预览」才真正执行一次渲染，避免连续任务堆积。
 - **内置 5 张样张**：横竖构图 RAW 全部提前解码并缓存，进入页面秒开，切到任意内置图立即显示。
 - **从预览到出片一条链**：在素材库挑 Look → 组包生成 ZVLOOK01 v2 → 下载或直接推送相机，全程在同一个窗口完成。
@@ -111,18 +111,18 @@ python backend/server.py --host 127.0.0.1 --port 8765
 
 | 输入 | 处理方式 |
 |---|---|
-| ARW | `arw_worker.py` 用带 `rawpy` 的解释器调用本机配置的上游解码模块，得到相机线性 `raw / 16383`，并按 LibRaw 方向标记旋转；直接进入模型，与训练 / 相机实现同域 |
+| ARW | `arw_worker.py` 用带 `rawpy` 的解释器调用项目内置解码器 `arw_decode.py`，读取 ARW 自身的黑电平 / 白平衡 / 缩放标签得到相机线性 `raw / 16383`，并按 LibRaw 方向标记旋转；直接进入模型，与训练 / 相机实现同域 |
 | JPG / PNG | 按 `invert_st_to_base_linear` 反推相机 Standard 渲染前的线性域（原厂 gamma96 + ST 矩阵逆），属近似入口（高光已裁切） |
 
 之后统一走：`matrix/1024` → `gamma96`（与 STOCK_GAMMA 按强度混合，再叠加 contrast / highlights / shadows / fade 的 tone10）→ 8 项 coef 色度 → 405 网格（5×9×9 非线性色度压扩）。单次多 Look 渲染在服务端串行执行，避免并发渲染峰值占用过高。
 
-**ARW 解码环境（可选）**：ARW 预览需要一个带 `rawpy` 的 Python 环境及本机可用的上游解码模块，依赖见 `requirements-arw.txt`：
+**ARW 解码环境（可选）**：ARW 预览只依赖一个带 `rawpy` 的 Python 环境（解码逻辑内置在 `backend/arw_decode.py`，不依赖外部项目），依赖见 `requirements-arw.txt`：
 
 ```powershell
 python -m pip install -r requirements-arw.txt
 ```
 
-解释器优先读取环境变量 `LUT_STUDIO_PYTHON`，其次尝试项目同级的 Python 虚拟环境目录，最后回退当前解释器；ARW 解码上游目录与模块名由环境变量 `LUT_STUDIO_UPSTREAM_DIR` 与本地配置 `data/studio/arw_worker.json`（不随仓库发布）指定，本地帧池目录可用 `LUT_STUDIO_TRAINING_FRAMES` 或本地配置 `data/studio/training_frames_dir.txt` 指定。环境缺失时仅 ARW 相关功能不可用，JPG / PNG、素材库、组包与相机管理不受影响。
+解释器优先读取环境变量 `LUT_STUDIO_PYTHON`，其次尝试项目同级的 Python 虚拟环境目录，最后回退当前解释器；本地帧池目录可用 `LUT_STUDIO_TRAINING_FRAMES` 或本地配置 `data/studio/training_frames_dir.txt` 指定。环境缺失时仅 ARW 相关功能不可用，JPG / PNG、素材库、组包与相机管理不受影响。
 
 ---
 
@@ -149,7 +149,8 @@ a7c_lut_studio/
 │  ├─ look_schema.py       recipe schema 校验与二进制打包
 │  ├─ grid_perm.py         405 网格置换表
 │  ├─ render.py            Look 渲染管线（inverse-ST / camera-linear / 缓存复用）
-│  ├─ arw_worker.py        ARW 解码子进程（需 rawpy 与本地配置的上游解码模块）
+│  ├─ arw_decode.py        内置 A7C ARW 相机线性域解码（SR2 标签、白平衡、块平均）
+│  ├─ arw_worker.py        ARW 解码子进程（调用内置解码器，需 rawpy）
 │  ├─ studio/              滤镜工坊后端（草稿、导入校验、预览、拟合、Look 微调、入库）
 │  └─ preprocess_builtin.py 内置 RAW 批量预处理脚本
 ├─ frontend/               React + Vite + Tailwind CSS v4 源码

@@ -1,7 +1,7 @@
 """LUT 效果示意渲染（PC 端 look 管线）。
 
 输入域与仓库训练/相机实现对齐：
-  - ARW：经 arw_worker.py（rawpy + 本地配置的上游解码模块）得到
+  - ARW：经 arw_worker.py（项目内置 A7C 解码器 + rawpy）得到
     相机线性 raw / 16383，直接进入模型，与训练/replay 同域。
   - JPG/PNG：按 fit_look.invert_st_to_base_linear 反推相机 Standard 渲染前的
     线性域（stock gamma96 + ST 矩阵逆），是近似入口（高光已裁切）。
@@ -381,10 +381,10 @@ def _resize_linear(base: np.ndarray, max_side: int) -> np.ndarray:
 
 def decode_arw_base_linear(image_bytes: bytes, max_side: int = 1100,
                            scale: int = 4, edit_cache: Path | None = None):
-    """用带 rawpy + bridge 的解释器解码 ARW，返回 camera-linear 输入域数组。
+    """用带 rawpy 的解释器解码 ARW，返回 camera-linear 输入域数组。
 
-    指定 edit_cache 时同时生成相机 Edit 渲染（legacy 链）的显示域 14-bit 缓存，
-    供 v17 DCP 精训/预览目标口径使用。
+    指定 edit_cache 时同时生成相机 Standard 显示链的 14-bit 渲染缓存，
+    供 DCP 精训/预览目标口径使用。
     """
     worker = Path(__file__).with_name("arw_worker.py")
     tmp_root = REPO_ROOT / "tmp"
@@ -441,7 +441,7 @@ def decode_arw_base_linear(image_bytes: bytes, max_side: int = 1100,
             detail = (proc.stderr or proc.stdout or "").strip().splitlines()
             last_err = (detail[-1] if detail else f"{py}: worker 退出码 {proc.returncode}")
         raise ArwUnavailable(
-            "ARW 预览需要 rawpy 与本机 ARW 解码上游模块（可用环境变量 LUT_STUDIO_PYTHON 指定带 rawpy 的虚拟环境，并配置 data/studio/arw_worker.json）；"
+            "ARW 预览需要带 rawpy 的 Python 环境（可用环境变量 LUT_STUDIO_PYTHON 指定虚拟环境）；"
             + (f"最近错误：{last_err}" if last_err else "未找到可用 Python 解释器"))
     finally:
         shutil.rmtree(workdir, ignore_errors=True)

@@ -618,7 +618,7 @@ export default function PreviewPage() {
                 </div>
                 <p className="text-[15px] font-medium text-ink">拖入照片，开始 Look 对比</p>
                 <p className="mt-1.5 max-w-md text-[12.5px] leading-relaxed text-dim">
-                  JPG / PNG 走 inverse-ST 近似入口；ARW 走带 rawpy 的本机解码管线，结果更贴近机身。
+                  JPG / PNG 走 inverse-ST 近似入口；ARW 走项目内置的 rawpy 解码管线，结果更贴近机身。
                 </p>
                 <span className="btn-primary mt-5">
                   <IconImage className="h-4 w-4" />
