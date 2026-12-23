@@ -1,7 +1,8 @@
 """烘焙细化：对手写前向（matrix → gamma96 → coef8 → 405 网格）做联合梯度优化。
 
 网格拟合得到的整数解只是分步最优；在合法字段范围内继续微调
-matrix / gamma96 / coef8 并交替重拟合网格，可把验证集 ΔE00 再压低约 10%~18%。
+matrix / gamma96 / coef8 并交替重拟合网格，配合按 ΔE00 的自适应样本加权，
+可把验证集 ΔE00 再压低约 10%~30%。
 所有优化结果都会重新走 look_schema.validate_recipe，越界候选直接丢弃。
 """
 from __future__ import annotations
@@ -219,8 +220,12 @@ def _build_recipe(candidate: dict, m, g, c, v) -> dict | None:
 
 
 def refine_candidate(candidate: dict, target: np.ndarray, samples: dict, meta: dict,
-                     outer: int = 6, iters: int = 30, train_n: int = 2400) -> dict | None:
-    """对已拟合的候选 recipe 做交替联合细化，返回验证集分数更优的新 recipe。"""
+                     outer: int = 8, iters: int = 40, train_n: int = 3200) -> dict | None:
+    """对已拟合的候选 recipe 做交替联合细化，返回验证集分数更优的新 recipe。
+
+    每次外循环后用当前 ΔE00 对训练样本做轻度自适应加权，让优化更关注尾部/难色样本；
+    网格拟合与基座参数交替更新，最终按验证集 ΔE00（mean + 0.12·P95）保留最优解。
+    """
     from . import look_bake as LB
     from . import look_edit as LE
 
@@ -234,7 +239,8 @@ def refine_candidate(candidate: dict, target: np.ndarray, samples: dict, meta: d
         return None
     x = xs[tr]
     t = target[tr]
-    sw = F.balanced_weights(F.srgb_to_lab(LB._to8(t)))
+    base_sw = F.balanced_weights(F.srgb_to_lab(LB._to8(t)))
+    sw = base_sw.copy()
     m = np.asarray(candidate["matrix"], dtype=np.float64).reshape(3, 3) / 1024.0
     g = np.asarray(candidate["gamma96"], dtype=np.float64) / 1023.0
     c = np.asarray(LE.model_coef8_from_recipe(candidate), dtype=np.float64)
@@ -254,13 +260,13 @@ def refine_candidate(candidate: dict, target: np.ndarray, samples: dict, meta: d
     if recipe is None:
         return None
     metrics = LB._score_on_val(recipe, samples, target)
-    best = (metrics["score"], recipe, metrics, 0)
-    lrs = {"M": 0.006, "G": 0.006, "C": 0.004, "V": 0.012}
+    best = (metrics["score"], recipe, metrics, 0, (m.copy(), g.copy(), c.copy()))
+    lrs = {"M": 0.008, "G": 0.008, "C": 0.005, "V": 0.014}
     for o in range(outer):
         params = {"M": m, "G": g, "C": c / 128.0, "V": v / 64.0}
         mm = {k: np.zeros_like(arr) for k, arr in params.items()}
         vv = {k: np.zeros_like(arr) for k, arr in params.items()}
-        decay = 1.0 - 0.5 * o / max(outer, 1)
+        decay = 1.0 - 0.45 * o / max(outer, 1)
         for it in range(1, iters + 1):
             loss, grads = _forward_backward(
                 x, params["M"], params["G"], params["C"] * 128.0,
@@ -286,20 +292,49 @@ def refine_candidate(candidate: dict, target: np.ndarray, samples: dict, meta: d
             break
         try:
             prefix, _ = LB._forward_prefix(r0, xs)
-            gres = F.fit_grid_checked(
+            # 外循环中间轮用快速单正则网格拟合；最终对最优基座再做完整双正则+连续取整拟合
+            _lam, gfast = F.fit_grid(
                 prefix, target, samples["train"], samples["tune"],
-                grid_model="nonlinear", lams=lams, limits=limits,
-                deadband=0, neutral_anchor=0,
+                grid_model="nonlinear", lams=(0.004,), rounds=2, limits=limits,
+                deadband=0, neutral_anchor=0, metric_fn=F._de00,
             )
+            v = np.asarray(gfast, dtype=np.float64)
         except Exception:
             break
-        v = np.asarray(gres["grid"], dtype=np.float64)
         recipe = _build_recipe(candidate, m, g, c, v)
         if recipe is None:
             break
         metrics = LB._score_on_val(recipe, samples, target)
         if metrics["score"] < best[0]:
-            best = (metrics["score"], recipe, metrics, o + 1)
+            best = (metrics["score"], recipe, metrics, o + 1, (m.copy(), g.copy(), c.copy()))
+        # 以当前训练集 ΔE00 轻度强调高误差颜色（尾部/记忆色），为下一轮联合细化加权
+        try:
+            pred = LB._forward_recipe(recipe, x)
+            d00 = F.delta_e00_from_lab(
+                F.srgb_to_lab(LB._to8(pred)), F.srgb_to_lab(LB._to8(t)))
+            focus = 0.75 + 0.55 * np.clip(d00 / 3.0, 0.0, 2.0)
+            sw = base_sw * focus
+            sw = sw / max(float(np.sqrt(np.mean(sw ** 2))), 1e-9)
+        except Exception:
+            sw = base_sw
+    # 对最优基座做一次完整网格拟合（双 lam + continuous round），通常可再降一点误差
+    bm, bg, bc = best[4]
+    try:
+        rb = _build_recipe(candidate, bm, bg, bc, v)
+        if rb is not None:
+            prefix, _ = LB._forward_prefix(rb, xs)
+            gres = F.fit_grid_checked(
+                prefix, target, samples["train"], samples["tune"],
+                grid_model="nonlinear", lams=lams, limits=limits,
+                deadband=0, neutral_anchor=0,
+            )
+            final_recipe = _build_recipe(candidate, bm, bg, bc, np.asarray(gres["grid"], dtype=np.float64))
+            if final_recipe is not None:
+                final_metrics = LB._score_on_val(final_recipe, samples, target)
+                if final_metrics["score"] < best[0]:
+                    best = (final_metrics["score"], final_recipe, final_metrics, best[3], best[4])
+    except Exception:
+        pass
     return {
         "recipe": best[1],
         "metrics": best[2],

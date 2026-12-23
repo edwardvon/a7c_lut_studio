@@ -30,20 +30,33 @@ from PIL import Image, ImageDraw
 from . import config as C
 from . import taxonomy as TAX
 
-RUBRIC_VERSION = "look-eval/1"
-PROMPT_VERSION = "look-eval-prompt/1"
+RUBRIC_VERSION = "look-eval/2"
+PROMPT_VERSION = "look-eval-prompt/2"
 EVAL_SET_VERSION = "eval_set_v1"
 
 DIMENSIONS = [
-    ("identity_fidelity", "滤镜风格还原度", "是否符合该滤镜族/源目标的核心风格特征"),
-    ("skin_tone", "肤色", "肤色是否自然、是否明显偏色"),
+    ("identity_fidelity", "滤镜风格符合度", "对照特征卡/TARGET，LOOK 是否体现该滤镜正确的核心风格特征（不是画面自然就算对）"),
+    ("effect_strength", "滤镜效果强度与方向", "相对 BEFORE，应有变化是否出现、方向是否正确、强度是否过弱/过强；与原图几乎无差别应低分"),
+    ("skin_tone", "肤色", "成片肤色是否自然、是否明显偏色（仅评价成片质量）"),
     ("highlight_rolloff", "高光过渡", "高光过渡是否自然、有无硬切或细节丢失"),
     ("shadow_detail", "暗部层次", "暗部是否有层次、是否死黑"),
-    ("hue_saturation", "色相与饱和", "色相、饱和度和整体色彩倾向是否协调"),
+    ("hue_saturation", "色相与饱和", "成片色相、饱和度和整体色彩倾向是否协调"),
     ("neutral_consistency", "中性灰一致性", "中性灰是否稳定、有无异常色偏"),
     ("artifacts", "伪影", "有无色带、断层、光晕、异常削波"),
 ]
 DIMENSION_KEYS = [d[0] for d in DIMENSIONS]
+QUALITY_DIMENSIONS = ("skin_tone", "highlight_rolloff", "shadow_detail",
+                      "hue_saturation", "neutral_consistency", "artifacts")
+STYLE_DIMENSIONS = ("identity_fidelity", "effect_strength")
+CRITICAL_FLAGS = frozenset({
+    "filter_mismatch", "render_anomaly", "effect_missing", "severe_artifacts",
+    "effect_wrong_direction",
+})
+WARN_FLAGS = frozenset({
+    "effect_too_weak", "effect_too_strong", "unexpected_color_shift",
+    "wrong_color_cast", "skin_issue", "highlight_clipping", "shadow_crush",
+    "banding", "halo", "neutral_tint", "target_mismatch",
+})
 VERDICTS = ("pass", "warn", "fail", "review_required")
 
 DEFAULT_CONFIG = {
@@ -204,17 +217,50 @@ def _apply_cube_domain(table, input_domain: str, before_u8: np.ndarray,
     return np.clip(disp * 255.0 + 0.5, 0, 255).astype(np.uint8)
 
 
+def _render_dcp_target_u8(source_path: Path, before_u8: np.ndarray,
+                          raw_npz: Path | None,
+                          frame_id: str | None = None) -> np.ndarray | None:
+    """按 Studio v17 DCP 口径渲染 TARGET：Edit 4.1 → ProPhoto → color-only → 饱和度缩放。"""
+    from .dcp_render import DcpProfile, SRGB_TO_PROPHOTO, srgb_decode
+    from .preview import DCP_TARGET_SAT, _DISPLAY_LUMA, _resize_rgb
+    try:
+        profile = DcpProfile.from_bytes(source_path.read_bytes(), source_path.name)
+        edit_path = None
+        if raw_npz is not None:
+            edit_path = Path(raw_npz).with_name(Path(raw_npz).stem + "_edit14.npy")
+        if (edit_path is None or not edit_path.is_file()) and frame_id:
+            from . import training as TR
+            edit_path = TR.ensure_frame_edit(frame_id)
+        if edit_path is None or not Path(edit_path).is_file():
+            return None
+        h, w = before_u8.shape[:2]
+        edit14 = np.asarray(np.load(str(edit_path)), dtype=np.float32)
+        if edit14.shape[:2] != (h, w):
+            edit14 = _resize_rgb(edit14, w, h)
+        edit01 = np.clip(edit14 / np.float32(16383.0), 0.0, 1.0)
+        pro = srgb_decode(edit01) @ SRGB_TO_PROPHOTO.T
+        out = profile.render(pro, ev=-profile.baseline_exposure_offset, apply_tone=False)
+        out = np.asarray(out, dtype=np.float64).reshape(h, w, 3)
+        y = out @ _DISPLAY_LUMA
+        out = np.clip(y[..., None] + (out - y[..., None]) * float(DCP_TARGET_SAT), 0.0, 1.0)
+        return np.clip(out * 255.0 + 0.5, 0, 255).astype(np.uint8)
+    except Exception:
+        return None
+
+
 def _render_target_u8(source_path, fmt: str, input_domain: str,
                       before_u8: np.ndarray, raw_npz: Path | None,
-                      terms: list[dict] | None = None) -> np.ndarray | None:
+                      terms: list[dict] | None = None,
+                      frame_id: str | None = None) -> np.ndarray | None:
     if not source_path:
         return None
     p = Path(source_path)
     if not p.is_file():
         return None
     fmt = (fmt or p.suffix.lstrip(".")).lower()
+    if fmt == "dcp":
+        return _render_dcp_target_u8(p, before_u8, raw_npz, frame_id=frame_id)
     if fmt != "cube":
-        # DCP 目标参考依赖 Studio Edit 4.1 缓存，离线评价不强行伪造
         return None
     from .preview import load_cube_table
     try:
@@ -358,7 +404,8 @@ def render_eval_pack(recipe: dict, *, look_id: str, look_name: str,
         before_u8 = _load_rgb_u8(fr["preview"])
         look_u8 = _render_look_u8(canon, fr["raw_linear"])
         target_u8 = _render_target_u8(source_path, source_fmt, input_domain,
-                                      before_u8, fr["raw_linear"], terms=terms)
+                                      before_u8, fr["raw_linear"], terms=terms,
+                                      frame_id=f"builtin:{Path(fr['arw']).name}")
         row = {"id": fr["id"], "before": before_u8, "look": look_u8,
                "target": target_u8}
         rendered_rows.append(row)
@@ -472,39 +519,91 @@ def build_prompt(manifest: dict, normalized: dict, terms: list[dict] | None = No
     traits = rubric.get("traits") or {}
     dim_lines = "\n".join(
         f"- {key}: {label}（{desc}）" for key, label, desc in DIMENSIONS)
+    summary_text = traits.get("summary") or "未提供"
+    trait_list = "、".join(f"{t}({t})" if not isinstance(t, str) else t
+                          for t in (traits.get("traits") or [])) or "未提供"
+    avoid_list = "、".join(str(t) for t in (traits.get("avoid") or [])) or "未提供"
     traits_text = json.dumps(traits, ensure_ascii=False, indent=2)
-    frame_ids = ", ".join(f["id"] for f in manifest.get("frames") or [])
+    frames = manifest.get("frames") or []
+    frame_ids = ", ".join(f["id"] for f in frames)
+    has_target = any((f.get("images") or {}).get("target") for f in frames)
+    target_note = (
+        "本评价包包含 TARGET（该滤镜的参考目标渲染）：风格判断优先看 LOOK 相对 TARGET "
+        "在影调、色彩、肤色、对比和特征方向上的接近程度。"
+        if has_target else
+        "本评价包没有 TARGET：风格判断必须以 BEFORE 为基线、以上述特征卡为预期方向，"
+        "检查 LOOK 相对 BEFORE 是否真的产生了特征卡描述的变化，以及变化方向/强度是否正确。")
     system = (
-        "你是严格的摄影调色评测员。你会看到一张效果对比联系表和一张局部放大对比图："
-        "BEFORE 为原图，LOOK 为待评滤镜效果，若存在 TARGET 则为该滤镜的参考目标渲染。"
-        "请只输出一个 JSON 对象，不要输出 Markdown 或额外说明。评分范围为 1-5，"
-        "5 表示完全达到预期，1 表示明显失败。必须基于实际画面观察，不得编造。")
-    user = f"""请按以下信息评价这个滤镜效果：
+        "你是严格的摄影调色与滤镜评测员。你要对同一组对比图做两项相互独立的评价："
+        "A. 成片质量评价（评价 LOOK 这张效果图本身是否可用、是否出现技术或观感缺陷）；"
+        "B. 滤镜风格还原评价（评价 LOOK 是否真的体现了该滤镜应有的风格特征，而不是把原图本身或一张普通干净的照片当成通过）。"
+        "你会看到一张效果对比联系表和一张局部放大对比图：BEFORE 为原图，LOOK 为待评滤镜效果，"
+        "若存在 TARGET 则为该滤镜的参考目标渲染。你必须只依据实际画面证据判断，"
+        "不得凭品牌、文件名、文字描述假设效果正确，也不得为了让滤镜通过而忽略问题。"
+        "请只输出一个 JSON 对象，不要输出 Markdown 或额外说明。评分范围为 1-5，5=完全达到预期，1=明显失败。")
+    user = f"""请评价这个滤镜的渲染效果。滤镜信息：
+- 规范键：{normalized.get('canonical_key')}
+- 品牌/族：{normalized.get('brand')} / {rubric.get('label_zh')} ({rubric.get('label_en')})
+- 滤镜类型：{normalized.get('look_type')}
+- 源类型：{(normalized.get('provenance') or {}).get('source_form')}
+- 描述：{rubric.get('description') or ''}
 
-滤镜规范键：{normalized.get('canonical_key')}
-品牌/族：{normalized.get('brand')} / {rubric.get('label_zh')} ({rubric.get('label_en')})
-滤镜类型：{normalized.get('look_type')}
-源类型：{(normalized.get('provenance') or {}).get('source_form')}
-描述：{rubric.get('description') or ''}
-该滤镜应有的特征卡：
-{traits_text}
-评价帧：{frame_ids}
+风格特征卡（风格评价的预期标准）：
+- 风格摘要：{summary_text}
+- 应体现特征：{trait_list}
+- 应避免：{avoid_list}
+- 原始特征卡 JSON：{traits_text}
 
-评分维度（每个维度给出 score 1-5、confidence 0-1、reason）：
+评价帧：{frame_ids}。{target_note}
+
+请分两部分独立评分，不要把两部分混为一谈：
+
+A. 成片质量（quality_score，1-5）：只看 LOOK 作为一张成片的完成度与可用性，不因风格强/弱加分或扣分。
+   - 检查曝光与白平衡是否正常、肤色是否自然、高光有无硬切、暗部有无死黑、
+     色相/饱和度是否协调、中性灰是否稳定、有无色带/断层/光晕/异常削波。
+   - 如果 LOOK 画面本身存在明显偏色、肤色崩坏、过曝/死黑、伪影等，必须如实扣分并写入 flags。
+
+B. 滤镜风格还原（style_score，1-5）：只看 LOOK 是否体现该滤镜应有的正确风格特征。
+   - 必须以 BEFORE 为基线比较 LOOK 的实际变化，再对照风格特征卡（有 TARGET 时优先对照 TARGET）。
+   - 判断三件事：① 特征卡要求的变化是否出现；② 方向是否正确；③ 强度是否合适（过弱/过强）。
+   - 若 LOOK 与 BEFORE 几乎没有可见差别，或变化方向与特征卡相反/无关，即使画面看起来“自然干净”，
+     identity_fidelity 和 effect_strength 也必须给低分，并标记 effect_too_weak / effect_missing /
+     filter_mismatch / effect_wrong_direction；不得判 pass。
+   - 若 LOOK 的变化明显超出特征卡（过度风格化、严重偏色、失去应有质感），同样降低风格分并标记
+     effect_too_strong / unexpected_color_shift。
+   - 若效果图存在技术缺陷导致看不出正确风格，风格分也应相应降低。
+   - 不要因为“效果很轻微/很自然”就默认它符合该滤镜；必须确认该族应有的可辨识特征确实存在。
+
+评分维度（每个维度给出 score 1-5、confidence 0-1、reason，reason 必须包含具体画面证据，如哪张样张/哪个区域）：
 {dim_lines}
 
-请检查：
-1) LOOK 是否符合上述风格特征并与 TARGET（若存在）一致；
-2) 肤色是否自然、中性灰是否稳定；
-3) 高光过渡与暗部层次是否自然，有无死白死黑；
-4) 有无色带、断层、光晕、异常削波等伪影。
+verdict 判定规则（必须遵守）：
+- pass：quality_score >= 3.5 且 style_score >= 3.5 且 identity_fidelity >= 3.5 且 effect_strength >= 3.0
+  且 artifacts >= 3.5，且没有关键 flags。
+- warn：quality_score 或 style_score 位于 2.5~3.5 之间，或存在次要问题（轻微色偏/效果偏弱或偏强/
+  局部肤色或高光问题），但整体仍可用。
+- fail：quality_score < 2.5 或 style_score < 2.5 或 identity_fidelity < 2.5 或 effect_strength < 2.5
+  或 artifacts < 2.5，或出现效果缺失/风格错位/明显偏色/严重伪影等关键问题。
+- review_required：画面无法判断（例如关键区域不可见/样张不足以判断），或置信度极低。
+- overall_score = 0.5 * quality_score + 0.5 * style_score。
+- flags 只能从以下词表选择，可多选：effect_missing, effect_too_weak, effect_too_strong,
+  effect_wrong_direction, filter_mismatch, unexpected_color_shift, target_mismatch,
+  wrong_color_cast, neutral_tint, skin_issue, highlight_clipping, shadow_crush, banding, halo,
+  render_anomaly, severe_artifacts。
+
+expected_traits 必须逐条覆盖风格特征卡中的每个 trait，并给出：
+trait（特征名）、expected（该特征预期的画面表现）、observed（LOOK 实际观察到的表现）、
+direction（ok | too_weak | too_strong | wrong | missing）、match（1-5）。
 
 只输出如下 JSON：
 {{
   "verdict": "pass|warn|fail|review_required",
+  "quality_score": 4.0,
+  "style_score": 4.0,
   "overall_score": 4.0,
   "dimensions": {{
     "identity_fidelity": {{"score": 4, "confidence": 0.8, "reason": "..."}},
+    "effect_strength": {{"score": 4, "confidence": 0.8, "reason": "..."}},
     "skin_tone": {{"score": 4, "confidence": 0.8, "reason": "..."}},
     "highlight_rolloff": {{"score": 4, "confidence": 0.8, "reason": "..."}},
     "shadow_detail": {{"score": 4, "confidence": 0.8, "reason": "..."}},
@@ -512,9 +611,11 @@ def build_prompt(manifest: dict, normalized: dict, terms: list[dict] | None = No
     "neutral_consistency": {{"score": 4, "confidence": 0.8, "reason": "..."}},
     "artifacts": {{"score": 4.5, "confidence": 0.8, "reason": "..."}}
   }},
-  "expected_traits": [{{"trait": "特征名", "match": 4, "observed": "..."}}],
+  "expected_traits": [
+    {{"trait": "特征名", "expected": "...", "observed": "...", "direction": "ok", "match": 4}}
+  ],
   "flags": [],
-  "summary": "一句话总结"
+  "summary": "一段话分别总结成片质量与风格符合度"
 }}"""
     return system, user
 
@@ -597,6 +698,16 @@ def call_vision_model(pack_dir: str | Path, manifest: dict, normalized: dict,
     raise last_err or EvaluationError("视觉模型调用失败")
 
 
+def _clamp_score(value):
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not (num == num) or num in (float("inf"), float("-inf")):
+        return None
+    return max(1.0, min(5.0, round(num, 2)))
+
+
 def normalize_eval_result(raw: dict, *, cfg: dict, subject_sha: str,
                           allow_missing_dims: bool = True) -> dict:
     if not isinstance(raw, dict):
@@ -610,12 +721,8 @@ def normalize_eval_result(raw: dict, *, cfg: dict, subject_sha: str,
         item = raw_dims.get(key)
         if not isinstance(item, dict):
             item = {"score": item} if item is not None else {}
-        try:
-            score = float(item.get("score"))
-        except (TypeError, ValueError):
-            score = None
+        score = _clamp_score(item.get("score"))
         if score is not None:
-            score = max(1.0, min(5.0, round(score, 2)))
             scores.append(score)
         try:
             conf = float(item.get("confidence"))
@@ -629,16 +736,64 @@ def normalize_eval_result(raw: dict, *, cfg: dict, subject_sha: str,
         }
     if not scores and not allow_missing_dims:
         raise EvaluationError("评价结果缺少有效评分维度")
-    overall = raw.get("overall_score", raw.get("overall"))
-    try:
-        overall = float(overall)
-    except (TypeError, ValueError):
-        overall = None
-    if overall is None and scores:
+
+    # 两部分独立汇总：成片质量 vs 滤镜风格还原
+    quality_parts = [dims[k]["score"] for k in QUALITY_DIMENSIONS
+                     if dims.get(k, {}).get("score") is not None]
+    style_parts = [dims[k]["score"] for k in STYLE_DIMENSIONS
+                   if dims.get(k, {}).get("score") is not None]
+    quality_score = _clamp_score(raw.get("quality_score"))
+    if quality_score is None and quality_parts:
+        quality_score = round(sum(quality_parts) / len(quality_parts), 2)
+    style_score = _clamp_score(raw.get("style_score"))
+    if style_score is None and style_parts:
+        style_score = round(sum(style_parts) / len(style_parts), 2)
+
+    overall = _clamp_score(raw.get("overall_score", raw.get("overall")))
+    if quality_score is not None and style_score is not None:
+        overall = round(0.5 * quality_score + 0.5 * style_score, 2)
+    elif overall is None and scores:
         overall = round(sum(scores) / len(scores), 2)
-    if overall is not None:
-        overall = max(1.0, min(5.0, round(overall, 2)))
-    verdict = str(raw.get("verdict") or "").strip().lower()
+
+    flags_raw = raw.get("flags") or []
+    if not isinstance(flags_raw, list):
+        flags_raw = [flags_raw]
+    flags = [str(f).strip() for f in flags_raw if str(f).strip()]
+    flag_set = {f.lower() for f in flags}
+    expected = raw.get("expected_traits") or []
+    if not isinstance(expected, list):
+        expected = [expected]
+
+    raw_verdict = str(raw.get("verdict") or "").strip().lower()
+    if raw_verdict not in VERDICTS:
+        raw_verdict = ""
+    verdict = raw_verdict
+    if quality_score is not None and style_score is not None:
+        identity = dims.get("identity_fidelity", {}).get("score")
+        effect = dims.get("effect_strength", {}).get("score")
+        artifacts = dims.get("artifacts", {}).get("score")
+        hard_fail = (
+            quality_score < 2.5 or style_score < 2.5
+            or (identity is not None and identity < 2.5)
+            or (effect is not None and effect < 2.5)
+            or (artifacts is not None and artifacts < 2.5)
+            or bool(flag_set & CRITICAL_FLAGS)
+        )
+        need_warn = (
+            quality_score < 3.5 or style_score < 3.5
+            or (identity is not None and identity < 3.5)
+            or (effect is not None and effect < 3.0)
+            or (artifacts is not None and artifacts < 3.5)
+            or bool(flag_set & WARN_FLAGS)
+        )
+        rule_verdict = "fail" if hard_fail else ("warn" if need_warn else "pass")
+        if raw_verdict == "review_required":
+            verdict = "review_required"
+        elif raw_verdict in ("pass", "warn", "fail"):
+            severity = {"pass": 0, "warn": 1, "fail": 2}
+            verdict = max((raw_verdict, rule_verdict), key=lambda v: severity[v])
+        else:
+            verdict = rule_verdict
     if verdict not in VERDICTS:
         if overall is None:
             verdict = "review_required"
@@ -648,12 +803,7 @@ def normalize_eval_result(raw: dict, *, cfg: dict, subject_sha: str,
             verdict = "warn"
         else:
             verdict = "fail"
-    flags = raw.get("flags") or []
-    if not isinstance(flags, list):
-        flags = [str(flags)]
-    expected = raw.get("expected_traits") or []
-    if not isinstance(expected, list):
-        expected = [expected]
+
     return {
         "eval_kind": "ai_visual",
         "subject_sha256": subject_sha,
@@ -661,11 +811,13 @@ def normalize_eval_result(raw: dict, *, cfg: dict, subject_sha: str,
         "model": str(cfg.get("model") or ""),
         "prompt_version": cfg.get("prompt_version") or PROMPT_VERSION,
         "rubric_version": cfg.get("rubric_version") or RUBRIC_VERSION,
+        "quality_score": quality_score,
+        "style_score": style_score,
         "overall_score": overall,
         "verdict": verdict,
         "dimensions": dims,
         "expected_traits": expected,
-        "flags": [str(f) for f in flags],
+        "flags": flags,
         "summary": str(raw.get("summary") or raw.get("reason") or ""),
         "raw_response": raw,
     }

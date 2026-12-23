@@ -242,14 +242,64 @@ class LookEvalTests(unittest.TestCase):
         self.assertEqual(norm["verdict"], "pass")
         self.assertEqual(norm["overall_score"], 4.4)
         self.assertEqual(set(norm["dimensions"]), set(EV.DIMENSION_KEYS))
-        # 越界夹取 + 缺 overall 自动计算 + verdict 推导
+        self.assertEqual(norm["quality_score"], 4.3)
+        self.assertEqual(norm["style_score"], 4.5)
+        # 越界夹取 + 双轴汇总：画质 1 分即使风格 5 分也必须 fail
         norm2 = EV.normalize_eval_result({
             "dimensions": {"identity_fidelity": {"score": 9},
                            "skin_tone": {"score": 1}},
         }, cfg=cfg, subject_sha="x")
         self.assertEqual(norm2["dimensions"]["identity_fidelity"]["score"], 5.0)
+        self.assertEqual(norm2["quality_score"], 1.0)
+        self.assertEqual(norm2["style_score"], 5.0)
         self.assertEqual(norm2["overall_score"], 3.0)
-        self.assertEqual(norm2["verdict"], "warn")
+        self.assertEqual(norm2["verdict"], "fail")
+        # 画面干净但滤镜效果缺失/过弱：模型给 pass 也必须被规则降级
+        norm3 = EV.normalize_eval_result({
+            "verdict": "pass",
+            "quality_score": 4.5,
+            "style_score": 4.2,
+            "dimensions": {
+                "identity_fidelity": {"score": 4},
+                "effect_strength": {"score": 4},
+                "artifacts": {"score": 4.5},
+            },
+            "flags": ["effect_too_weak"],
+        }, cfg=cfg, subject_sha="y")
+        self.assertEqual(norm3["verdict"], "warn")
+        norm4 = EV.normalize_eval_result({
+            "verdict": "pass",
+            "quality_score": 4.5,
+            "style_score": 4.2,
+            "dimensions": {
+                "identity_fidelity": {"score": 4},
+                "effect_strength": {"score": 4},
+                "artifacts": {"score": 4.5},
+            },
+            "flags": ["filter_mismatch"],
+        }, cfg=cfg, subject_sha="z")
+        self.assertEqual(norm4["verdict"], "fail")
+
+    def test_prompt_separates_quality_and_style(self):
+        manifest = {
+            "frames": [{"id": "iso100", "images": {"before": "a.png", "look": "b.png"}}],
+        }
+        normalized = {
+            "canonical_key": "hasselblad.hncs",
+            "brand": "hasselblad",
+            "family": "hasselblad.hncs",
+            "look_type": "look_type.camera_profile",
+            "provenance": {"source_form": "dcp"},
+        }
+        system, user = EV.build_prompt(manifest, normalized)
+        self.assertIn("成片质量", user)
+        self.assertIn("风格还原", user)
+        self.assertIn("effect_strength", user)
+        self.assertIn("quality_score", user)
+        self.assertIn("style_score", user)
+        self.assertIn("没有 TARGET", user)
+        self.assertIn("effect_missing", user)
+        self.assertIn("不得判 pass", user)
 
     def test_render_pack_and_fake_response(self):
         if not self.ready:

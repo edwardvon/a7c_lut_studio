@@ -1,9 +1,9 @@
 """已有 Look 微调：专业预调节控件 → 机内 Look 参数烘焙。
 
 控件层就是完整的 pre_adjust（影调/曲线/色彩/颜色混合 HSL/分离色调/强度）；
-真正写进机内条目时由 look_bake.py 建立色彩烘焙模型，保留源 Look 的
-matrix / gamma96 / coef8 / defaults，仅重拟合 405 网格残差（必要时尝试
-显示域 gamma96 候选初始解），以最小化与「源 Look + 预调节」目标的误差。
+真正写进机内条目时由 look_bake.py 建立色彩烘焙模型：以源 Look 的
+matrix / gamma96 / coef8 / defaults 为基础重拟合 405 网格残差，最终高精度烘焙
+再以多候选与联合梯度细化（bake_refine）压低相对「源 Look + 预调节」目标的 ΔE00。
 本模块保留控件规范化、旧草稿迁移与配方校验/报告等纯逻辑。
 """
 from __future__ import annotations

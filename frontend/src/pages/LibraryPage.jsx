@@ -51,6 +51,9 @@ export default function LibraryPage() {
   const [editPack, setEditPack] = useState(null)
   const [editLook, setEditLook] = useState(null)
   const [savingEdit, setSavingEdit] = useState(false)
+  const [lookMeta, setLookMeta] = useState(null)
+  const [lookMetaLoading, setLookMetaLoading] = useState(false)
+  const [lookMetaError, setLookMetaError] = useState('')
 
   const inputRef = useRef(null)
   const selectedRef = useRef(selectedId)
@@ -320,6 +323,47 @@ export default function LibraryPage() {
     }
   }
 
+  const openLookDetail = async (look) => {
+    setLookMeta({ ...look, loading: true })
+    setLookMetaLoading(true)
+    setLookMetaError('')
+    try {
+      const d = await apiFetch(`/api/library/looks/${look.id}`)
+      setLookMeta(d.look)
+    } catch (e) {
+      setLookMetaError(e.message || '读取溯源与评价失败')
+    } finally {
+      setLookMetaLoading(false)
+    }
+  }
+
+  const evalBadgeTone = (status) => (
+    status === 'pass' ? 'good'
+      : status === 'fail' ? 'bad'
+        : status === 'missing' || status === 'stale' ? 'default' : 'warn')
+
+  const evalStatusText = (status) => (
+    status === 'missing' ? '待AI评价'
+      : status === 'stale' ? '评价过期'
+        : status ? `AI ${status}` : '待AI评价')
+
+  const dimensionEntries = (ev) => {
+    const dims = ev?.dimensions || {}
+    const labels = {
+      identity_fidelity: '滤镜风格符合度',
+      effect_strength: '效果强度与方向',
+      skin_tone: '肤色',
+      highlight_rolloff: '高光过渡',
+      shadow_detail: '暗部层次',
+      hue_saturation: '色相与饱和',
+      neutral_consistency: '中性灰一致性',
+      artifacts: '伪影',
+    }
+    return Object.entries(labels).map(([key, label]) => ({
+      key, label, ...(dims[key] || {}),
+    }))
+  }
+
   return (
     <div className="mx-auto max-w-[1600px] p-3 sm:p-6">
       <PageHeader
@@ -529,7 +573,19 @@ export default function LibraryPage() {
                             </span>
                             {l.is_v2 ? <Badge tone="info">v2</Badge> : <Badge tone="warn">v1 旧版</Badge>}
                             {l.grid_enabled ? <Badge tone="good">网格</Badge> : null}
+                            {l.eval_status ? (
+                              <Badge tone={evalBadgeTone(l.eval_status)}>
+                                {evalStatusText(l.eval_status)}
+                                {l.eval_score != null ? ` · ${l.eval_score}` : ''}
+                              </Badge>
+                            ) : null}
                           </div>
+                          {l.canonical_key ? (
+                            <div className="mt-1 truncate font-mono text-[10.5px] text-faint/80">
+                              {l.canonical_key}
+                              {l.family_label_zh ? ` · ${l.family_label_zh}` : ''}
+                            </div>
+                          ) : null}
                           <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-faint">
                             <button
                               type="button"
@@ -546,6 +602,10 @@ export default function LibraryPage() {
                           </div>
                         </div>
                         <div className="flex shrink-0 items-center gap-1.5">
+                          <button type="button" className="btn px-2 py-1 text-[12px]" onClick={() => openLookDetail(l)}>
+                            <IconLayers className="h-3.5 w-3.5" />
+                            溯源
+                          </button>
                           <button type="button" className="btn px-2 py-1 text-[12px]" onClick={() => previewLook(l)}>
                             <IconEye className="h-3.5 w-3.5" />
                             预览
@@ -760,6 +820,9 @@ export default function LibraryPage() {
                                       {l.canonical_key}
                                     </div>
                                   ) : null}
+                                  <div className="truncate text-[10px] text-faint/80">
+                                    {[l.family_label_zh, l.family_label].filter(Boolean).join(' · ')}
+                                  </div>
                                 </div>
                               </div>
                             </td>
@@ -807,6 +870,15 @@ export default function LibraryPage() {
                                   title="编辑 Look 名称 / ID"
                                 >
                                   <IconEdit className="h-3.5 w-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn px-2 py-1 text-[12px]"
+                                  onClick={() => openLookDetail(l)}
+                                  title="查看溯源、标签与 AI 评价详情"
+                                >
+                                  <IconLayers className="h-3.5 w-3.5" />
+                                  溯源
                                 </button>
                                 <button
                                   type="button"
@@ -869,12 +941,8 @@ export default function LibraryPage() {
                             ) : null}
                             <div className="mt-1 flex flex-wrap gap-1">
                               {l.eval_status ? (
-                                <Badge tone={l.eval_status === 'pass'
-                                  ? 'good'
-                                  : l.eval_status === 'fail' ? 'bad'
-                                    : l.eval_status === 'missing' || l.eval_status === 'stale' ? 'default' : 'warn'}>
-                                  {l.eval_status === 'missing' ? '待AI评价'
-                                    : l.eval_status === 'stale' ? '评价过期' : `AI ${l.eval_status}`}
+                                <Badge tone={evalBadgeTone(l.eval_status)}>
+                                  {evalStatusText(l.eval_status)}
                                 </Badge>
                               ) : null}
                               {l.eval_score != null ? (
@@ -884,7 +952,15 @@ export default function LibraryPage() {
                             <div className="mt-1 text-[11px] leading-relaxed text-dim">{fmtAdjustSummary(l)}</div>
                           </div>
                         </div>
-                        <div className="mt-2.5 flex items-center gap-1.5">
+                        <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            className="btn px-2 py-1.5 text-[12px]"
+                            onClick={() => openLookDetail(l)}
+                          >
+                            <IconLayers className="h-3.5 w-3.5" />
+                            溯源
+                          </button>
                           <button
                             type="button"
                             className="btn px-2 py-1.5 text-[12px]"
@@ -1046,6 +1122,213 @@ export default function LibraryPage() {
                 onChange={(e) => setEditLook((s) => ({ ...s, look_id: e.target.value }))}
               />
             </div>
+          </div>
+        ) : null}
+      </Modal>
+
+      <Modal
+        open={Boolean(lookMeta)}
+        onClose={() => setLookMeta(null)}
+        title={`溯源与 AI 评价${lookMeta?.name ? ` · ${lookMeta.name}` : ''}`}
+        subtitle={lookMeta?.canonical_key
+          ? `规范键 ${lookMeta.canonical_key}${lookMeta.family_label_zh ? `（${lookMeta.family_label_zh}）` : ''}`
+          : '规范化词表、来源信息与视觉模型评价记录'}
+        size="xl"
+        footer={
+          <button type="button" className="btn" onClick={() => setLookMeta(null)}>
+            关闭
+          </button>
+        }
+      >
+        {lookMetaError ? (
+          <Notice tone="bad" className="mb-3">读取溯源与评价失败：{lookMetaError}</Notice>
+        ) : null}
+        {lookMetaLoading && !lookMeta?.provenance ? (
+          <div className="flex items-center justify-center gap-2 py-10 text-[12.5px] text-dim">
+            <Spinner className="h-4 w-4 text-accent" />
+            正在读取溯源与评价…
+          </div>
+        ) : lookMeta ? (
+          <div className="space-y-4 text-[12px]">
+            {/* 溯源信息 */}
+            <section className="rounded-lg border border-line bg-panel2/40 p-3">
+              <div className="mb-2 flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-ink">溯源信息</span>
+                {lookMeta.provenance?.source_form ? (
+                  <Badge tone="info">{lookMeta.provenance.source_form}</Badge>
+                ) : null}
+                {lookMeta.provenance?.look_type ? (
+                  <Badge tone="default">{lookMeta.provenance.look_type}</Badge>
+                ) : null}
+              </div>
+              <div className="grid gap-x-4 gap-y-1.5 sm:grid-cols-2">
+                <div><span className="text-faint">规范键：</span><span className="font-mono text-dim">{lookMeta.provenance?.canonical_key || '-'}</span></div>
+                <div><span className="text-faint">变体：</span><span className="font-mono text-dim">{lookMeta.provenance?.variant || '-'}</span></div>
+                <div><span className="text-faint">品牌：</span><span className="text-dim">{lookMeta.provenance?.brand_label || lookMeta.provenance?.brand || '-'}</span></div>
+                <div><span className="text-faint">族：</span><span className="text-dim">{lookMeta.provenance?.family_label || lookMeta.provenance?.family || '-'}{lookMeta.provenance?.family_label_zh ? ` · ${lookMeta.provenance.family_label_zh}` : ''}</span></div>
+                <div className="sm:col-span-2"><span className="text-faint">描述：</span><span className="text-dim">{lookMeta.provenance?.description || '-'}</span></div>
+                <div><span className="text-faint">源文件：</span><span className="font-mono text-dim">{lookMeta.provenance?.source_filename || '-'}</span></div>
+                <div><span className="text-faint">授权：</span><span className="text-dim">{lookMeta.provenance?.license || '-'}</span></div>
+                {lookMeta.provenance?.source_sha256 ? (
+                  <div className="sm:col-span-2"><span className="text-faint">源 SHA-256：</span><span className="break-all font-mono text-[11px] text-dim">{lookMeta.provenance.source_sha256}</span></div>
+                ) : null}
+                {lookMeta.provenance?.source_url ? (
+                  <div className="sm:col-span-2"><span className="text-faint">来源：</span><a className="break-all text-accent underline" href={lookMeta.provenance.source_url} target="_blank" rel="noreferrer">{lookMeta.provenance.source_url}</a></div>
+                ) : null}
+                {lookMeta.provenance?.input_chain ? (
+                  <div className="sm:col-span-2">
+                    <span className="text-faint">输入链：</span>
+                    <span className="font-mono text-[11px] text-dim">
+                      {[
+                        lookMeta.provenance.input_chain.kind,
+                        lookMeta.provenance.input_chain.input_type,
+                        lookMeta.provenance.input_chain.cube_input
+                          ? `cube_input=${lookMeta.provenance.input_chain.cube_input}` : null,
+                        lookMeta.provenance.input_chain.dcp_base
+                          ? `dcp_base=${lookMeta.provenance.input_chain.dcp_base}` : null,
+                        lookMeta.provenance.input_chain.dcp_tone
+                          ? `dcp_tone=${lookMeta.provenance.input_chain.dcp_tone}` : null,
+                        lookMeta.provenance.input_chain.white_point != null
+                          ? `white=${lookMeta.provenance.input_chain.white_point}` : null,
+                        lookMeta.provenance.input_chain.port_matrix ? 'dynamic_port' : null,
+                      ].filter(Boolean).join(' · ') || '-'}
+                    </span>
+                  </div>
+                ) : null}
+                {lookMeta.provenance?.pipeline || lookMeta.provenance?.fit_summary ? (
+                  <div className="sm:col-span-2">
+                    <span className="text-faint">拟合：</span>
+                    <span className="font-mono text-[11px] text-dim">
+                      {[
+                        lookMeta.provenance.pipeline?.tool,
+                        lookMeta.provenance.pipeline?.mode,
+                        lookMeta.provenance.pipeline?.kind,
+                        lookMeta.provenance.pipeline?.target_sat != null
+                          ? `sat=${lookMeta.provenance.pipeline.target_sat}` : null,
+                        lookMeta.provenance.pipeline?.exposure_ev != null
+                          ? `ev=${lookMeta.provenance.pipeline.exposure_ev}` : null,
+                        lookMeta.provenance.fit_summary?.metrics?.all?.post?.de00_mean != null
+                          ? `ΔE00=${Number(lookMeta.provenance.fit_summary.metrics.all.post.de00_mean).toFixed(3)}` : null,
+                        lookMeta.provenance.fit_summary?.holdout?.aggregate?.grid_de00_mean != null
+                          ? `holdout=${Number(lookMeta.provenance.fit_summary.holdout.aggregate.grid_de00_mean).toFixed(3)}` : null,
+                      ].filter(Boolean).join(' · ') || '-'}
+                    </span>
+                  </div>
+                ) : null}
+              </div>
+              {(lookMeta.tags || []).length ? (
+                <div className="mt-2.5 flex flex-wrap gap-1">
+                  {lookMeta.tags.map((t) => (
+                    <span key={t.id || t.term}
+                          className="rounded-md border border-line px-1.5 py-0.5 text-[10.5px] text-dim"
+                          title={`${t.facet} · ${t.term}`}>
+                      {t.label_zh || t.term}
+                    </span>
+                  ))}
+                </div>
+              ) : null}
+              
+            </section>
+
+            {/* AI 评价 */}
+            <section className="rounded-lg border border-line bg-panel2/40 p-3">
+              <div className="mb-2 flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-ink">AI 评价</span>
+                {lookMeta.latest_evaluation ? (
+                  <>
+                    <Badge tone={evalBadgeTone(lookMeta.latest_evaluation.verdict)}>
+                      {lookMeta.latest_evaluation.verdict || 'review_required'}
+                    </Badge>
+                    {lookMeta.latest_evaluation.overall_score != null ? (
+                      <span className="font-mono text-dim">{lookMeta.latest_evaluation.overall_score} / 5</span>
+                    ) : null}
+                    {lookMeta.latest_evaluation.quality_score != null ? (
+                      <span className="text-[11px] text-faint">成片质量 <span className="font-mono text-dim">{lookMeta.latest_evaluation.quality_score}</span></span>
+                    ) : null}
+                    {lookMeta.latest_evaluation.style_score != null ? (
+                      <span className="text-[11px] text-faint">风格还原 <span className="font-mono text-dim">{lookMeta.latest_evaluation.style_score}</span></span>
+                    ) : null}
+                  </>
+                ) : (
+                  <Badge tone="warn">未评价</Badge>
+                )}
+                {lookMeta.evaluations?.length > 1 ? (
+                  <span className="text-[11px] text-faint">共 {lookMeta.evaluations.length} 次评价，显示最新</span>
+                ) : null}
+              </div>
+              {lookMeta.latest_evaluation ? (
+                <>
+                  <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-faint">
+                    <span>模型：<span className="font-mono text-dim">{lookMeta.latest_evaluation.model || '-'}</span></span>
+                    <span>评价集：<span className="font-mono text-dim">{lookMeta.latest_evaluation.eval_set_version || '-'}</span></span>
+                    <span>提示词：<span className="font-mono text-dim">{lookMeta.latest_evaluation.prompt_version || '-'}</span></span>
+                    <span>时间：<span className="text-dim">{lookMeta.latest_evaluation.created_at || '-'}</span></span>
+                  </div>
+                  {lookMeta.latest_evaluation.summary ? (
+                    <div className="mt-2 rounded-md border border-line bg-bg/30 p-2 text-dim">
+                      {lookMeta.latest_evaluation.summary}
+                    </div>
+                  ) : null}
+                  {Array.isArray(lookMeta.latest_evaluation.flags) && lookMeta.latest_evaluation.flags.length ? (
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] text-faint">flags：</span>
+                      {lookMeta.latest_evaluation.flags.map((f) => (
+                        <span key={String(f)}
+                              className="rounded-md border border-warn/40 bg-warn/10 px-1.5 py-0.5 font-mono text-[10.5px] text-warn">
+                          {String(f)}
+                        </span>
+                      ))}
+                    </div>
+                  ) : null}
+                  <div className="mt-3 grid gap-1.5 sm:grid-cols-2">
+                    {dimensionEntries(lookMeta.latest_evaluation).map((d) => (
+                      <div key={d.key} className="rounded-md border border-line bg-bg/30 p-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11.5px] font-medium text-ink">{d.label}</span>
+                          <span className="font-mono text-[11px] text-dim">
+                            {d.score != null ? `${d.score}/5` : '-'}
+                            {d.confidence != null ? ` · 置信 ${d.confidence}` : ''}
+                          </span>
+                        </div>
+                        {d.reason ? <div className="mt-1 text-[11px] leading-relaxed text-faint">{d.reason}</div> : null}
+                      </div>
+                    ))}
+                  </div>
+                  {Array.isArray(lookMeta.latest_evaluation.expected_traits)
+                    && lookMeta.latest_evaluation.expected_traits.length ? (
+                    <div className="mt-3">
+                      <div className="mb-1 text-[11px] text-faint">特征匹配</div>
+                      <div className="space-y-1">
+                        {lookMeta.latest_evaluation.expected_traits.map((tr, i) => (
+                          <div key={`${tr?.trait || 'trait'}-${i}`} className="text-[11px] text-dim">
+                            <span className="font-mono text-ink">{tr?.trait}</span>
+                            {tr?.match != null ? <span className="ml-1.5 font-mono text-faint">match {tr.match}/5</span> : null}
+                            {tr?.observed ? <span className="ml-1.5 text-faint">{tr.observed}</span> : null}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
+                  {lookMeta.latest_evaluation.id && lookMeta.latest_evaluation.assets ? (
+                    <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                      {['contact_sheet', 'crop_sheet'].map((key) => {
+                        const rel = lookMeta.latest_evaluation.assets?.[key]
+                        if (!rel) return null
+                        const url = `/api/library/evaluations/${lookMeta.latest_evaluation.id}/asset/${String(rel).split('/').map(encodeURIComponent).join('/')}`
+                        return (
+                          <a key={key} href={url} target="_blank" rel="noreferrer"
+                             className="block overflow-hidden rounded-md border border-line bg-bg/30">
+                            <img src={url} alt={key} className="h-auto w-full object-contain" loading="lazy" />
+                          </a>
+                        )
+                      })}
+                    </div>
+                  ) : null}
+                </>
+              ) : (
+                <div className="text-[11.5px] text-faint">暂无 AI 评价记录，可在入库页运行评价或通过批处理脚本生成。</div>
+              )}
+            </section>
           </div>
         ) : null}
       </Modal>

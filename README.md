@@ -40,7 +40,8 @@
 - 对比验收：左侧主画布支持原片 / 分屏对比 / 目标参考 / 机内模拟 / 差异 ×4，可切换训练样张或上传本地 RAW / JPG 样张（不修改训练结果）；右侧检视栏提供画面分析（Gamma / RGB 曲线、直方图、CIELAB 色彩分布、矩阵热图）与拟合指标（all / train / dev / test 的 ΔE00、P95、网格门禁等）。
 - 入库以 Look 为单位：第 5 步只需填写 Look 信息并确认入库，无需填写包名；后端自动派生单 Look 机内包名并生成 v2 包写入素材库，已入库后可下载 v2 / v1 兼容包。
 - 从已有 Look 微调（`/studio/look`）：从素材库选 Look 或上传 `.bin`，左侧机内渲染预览（预览样张支持内置 RAW，也可从下拉里导入自己的 `.ARW`；可拖动浮动直方图 / gamma），右侧「调参 / 参考初调」检视面板；满意后进入独立「入库 Look」页面确认入库（不覆盖源 Look）。
-- **自动 AI 评价**：入库页可点击「运行 AI 评价」，用固定评价帧集渲染原图 / 机内 Look（cube 源额外带目标参考），生成联系表与局部放大图，调用 OpenAI 兼容视觉模型 API，按滤镜特征卡对身份还原、肤色、高光、暗部、色相饱和、中性灰、伪影 7 个维度 1–5 分评分；评价结果随 Look 入库写入 `evaluations` 表。评价**仅警告不阻断**，详见 `backend/studio/look_eval.py`。
+- 微调烘焙精度：以源 Look 的浮点显示域渲染为拟合目标，扩充高光/饱和色/记忆色合成色立体并纳入内置 RAW 与本地帧缓存样本；最终高精度烘焙会评估多个初始候选，并按验证集 ΔE00 做自适应加权的联合细化（matrix / gamma96 / coef8 / 405 网格交替优化），快速预览仍保持轻量；超出 405 网格容量的强分离色调等调整仍会显示烘焙质量告警。
+- **自动 AI 评价**：入库页可点击「运行 AI 评价」，用固定评价帧集渲染原图 / 机内 Look（cube / DCP 源额外带目标参考，DCP 按 Studio v17 口径渲染），生成联系表与局部放大图，调用 OpenAI 兼容视觉模型 API，分「成片质量」「滤镜风格还原」双轴独立评分（`quality_score` / `style_score`），覆盖风格符合度、效果强度与方向、肤色、高光、暗部、色相饱和、中性灰、伪影 8 个维度 1–5 分；结果由后端规则复核（效果缺失/风格错位/严重画质问题不得判 pass）。评价结果随 Look 入库写入 `evaluations` 表，评价**仅警告不阻断**，详见 `backend/studio/look_eval.py`。
 - **规范溯源与标签**：每个 Look 入库时统一归一为英文规范键（如 `fujifilm.classic_negative`、`hasselblad.hncs.x2d_100c`、`sony.st`），中文名与常见缩写（如「富士NC / ClassicNeg / NC / 经典负片」）作为别名归并；品牌、族、特征、用途与来源信息分别落入 `taxonomy_terms`、`look_provenance`、`look_tags` 表。未知名称进入 `other.unclassified` 待整理队列。
 - 当前精训入口暂隐藏（管线待优化），快速拟合可直接使用。
 
@@ -184,7 +185,7 @@ a7c_lut_studio/
 - 服务参数：`--host`（默认 `127.0.0.1`）、`--port`（默认 `8765`）、`--db`（默认 `data/lut_library.db`）。
 - 自定义 RAW 样张：微调页「导入自定义 RAW」上传的 `.ARW` 存于 `data/studio/custom_frames/`（环境变量 `LUT_STUDIO_CUSTOM_FRAMES` 可覆盖），会出现在预览样张下拉中供再次切换；不写入相机。
 - AI 评价配置：`data/studio/eval_config.json`（环境变量 `LUT_EVAL_CONFIG` 可覆盖）配置 `base_url`、`model`、`api_key_env`（默认 `LUT_EVAL_API_KEY`）、`prompt_version`、`eval_set_version`、`frame_limit` 等；API Key 只从环境变量读取，不写入仓库。评价渲染包与评分结果存于 `data/studio/evaluations/<subject_sha256>/<run_id>/`，按内容哈希复用，配方变化自动视为过期。
-- 数据库扩展：在原有 `packs` / `looks` 之外新增 `taxonomy_terms`（受控词表）、`look_provenance`（品牌/族/变体/来源/授权/输入链/拟合流水线）、`look_tags`、`evaluations`（模型、提示词/rubric 版本、7 维评分、flags、评价资产与过期校验）。旧库可执行 `python -B scripts/migrate_look_metadata.py` 幂等回填。
+- 数据库扩展：在原有 `packs` / `looks` 之外新增 `taxonomy_terms`（受控词表）、`look_provenance`（品牌/族/变体/来源/授权/输入链/拟合流水线）、`look_tags`、`evaluations`（模型、提示词/rubric 版本、成片质量/风格还原双轴分、8 维评分、flags、评价资产与过期校验）。旧库可执行 `python -B scripts/migrate_look_metadata.py` 幂等回填。
 - 批量流水线：`python -B scripts/lut_batch.py --fit-root ../a7c_custom_lut/tmp/train_look` 扫描 `fit_summary.json`，渲染评价包、调用视觉模型并规范化入库；`--render-only` 只渲染不调用 API，`--no-eval` / `--no-import` / `--dry-run` 可按需裁剪步骤，汇总写 `tmp/lut_batch_summary.json`。
 - 浏览器 localStorage：
   - 相机连接信息：`lutpc.cam.ip` / `lutpc.cam.port` / `lutpc.cam.token`

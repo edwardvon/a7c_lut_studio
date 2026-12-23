@@ -112,6 +112,8 @@ CREATE TABLE IF NOT EXISTS evaluations (
     model                TEXT    NOT NULL DEFAULT '',
     prompt_version       TEXT    NOT NULL DEFAULT '',
     rubric_version       TEXT    NOT NULL DEFAULT '',
+    quality_score        REAL,
+    style_score          REAL,
     overall_score        REAL,
     verdict              TEXT    NOT NULL DEFAULT '',
     dimensions_json      TEXT,
@@ -171,7 +173,9 @@ class Store:
             for table, column, ddl in (
                     ("look_provenance", "description", "TEXT NOT NULL DEFAULT ''"),
                     ("look_provenance", "look_type", "TEXT NOT NULL DEFAULT ''"),
-                    ("evaluations", "eval_dir", "TEXT NOT NULL DEFAULT ''")):
+                    ("evaluations", "eval_dir", "TEXT NOT NULL DEFAULT ''"),
+                    ("evaluations", "quality_score", "REAL"),
+                    ("evaluations", "style_score", "REAL")):
                 tcols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
                 if tcols and column not in tcols:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
@@ -485,16 +489,27 @@ class Store:
             overall = None if overall is None else float(overall)
         except (TypeError, ValueError):
             overall = None
+        quality = rec.get("quality_score")
+        style = rec.get("style_score")
+        try:
+            quality = None if quality is None else float(quality)
+        except (TypeError, ValueError):
+            quality = None
+        try:
+            style = None if style is None else float(style)
+        except (TypeError, ValueError):
+            style = None
         cur = conn.execute(
             """INSERT INTO evaluations (
                    look_db_id, pack_id, canonical_key, subject_sha256, eval_kind,
                    eval_set_version, model, prompt_version, rubric_version,
-                   overall_score, verdict, dimensions_json, expected_traits_json,
+                   quality_score, style_score, overall_score, verdict,
+                   dimensions_json, expected_traits_json,
                    flags_json, summary, assets_json, metrics_json, raw_response_json,
                    eval_dir, created_at, accepted)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (look_db_id, pack_id, canonical_key, sha, eval_kind, set_v, model,
-             prompt_v, rubric_v, overall, str(rec.get("verdict") or ""),
+             prompt_v, rubric_v, quality, style, overall, str(rec.get("verdict") or ""),
              _json_dumps(dimensions), _json_dumps(expected), _json_dumps(flags),
              str(rec.get("summary") or ""), _json_dumps(assets),
              _json_dumps(metrics), _json_dumps(raw),

@@ -1,12 +1,12 @@
 """已有 Look 微调的色彩烘焙模型。
 
 思路：
-- 目标 = 源 Look 机内默认渲染（uint8 显示域）→ 预调节（完整专业面板）输出；
-- 直接保留源 Look 的 matrix / gamma96 / coef8 / defaults，只重拟合 405 网格残差；
-  对强全局影调/曝光再额外评估一个「显示域 gamma96 映射」候选初始解，按验证集误差择优；
+- 目标 = 源 Look 机内默认渲染（浮点显示域）→ 预调节（完整专业面板）输出，避免预调前先量化成 8-bit；
+- 以源 Look 的 matrix / gamma96 / coef8 / defaults 为基础候选，仅重拟合 405 网格残差；
+  对强全局影调/曝光及最终高精度烘焙，额外评估「显示域 gamma96 映射」候选初始解，按验证集 ΔE00 择优；
 - 网格拟合复用 fitmath 的感知加权 IRLS + 平滑正则（build design 与机内前向同一数学），
-  并在合法字段范围内用 bake_refine 联合微调 matrix/gamma96/coef8 与网格（交替重拟合），
-  样本来自合成色立体 + 内置 RAW 实际像素，按 train/tune/val 划分；纯 numpy 计算，无迭代训练管线；
+  并在合法字段范围内用 bake_refine 联合微调 matrix/gamma96/coef8 与网格（交替重拟合 + ΔE 自适应加权），
+  样本来自扩展合成色立体（含高光/饱和色/记忆色）+ 内置 RAW 实际像素，按 train/tune/val 划分；纯 numpy 计算；
 - 输出仍是标准 ZVLOOK01 v2 recipe，预览与导出一致。
 """
 from __future__ import annotations
@@ -44,21 +44,68 @@ def _display_luma() -> np.ndarray:
 
 
 def _make_synthetic(seed: int = 20261221) -> np.ndarray:
-    levels = np.array([0.0, 0.02, 0.05, 0.09, 0.14, 0.20, 0.27, 0.35, 0.45])
+    # 覆盖暗部到高光（相机线性域 0..1，考虑白平衡增益可略超 1）与饱和色，
+    # 避免 405 网格在高光/纯色区域缺样本而失准。
+    levels = np.array([0.0, 0.015, 0.04, 0.08, 0.13, 0.20, 0.28, 0.38, 0.50, 0.65, 0.82, 1.0])
     cube = np.stack(np.meshgrid(levels, levels, levels, indexing="ij"), axis=-1).reshape(-1, 3)
-    ramp = np.linspace(0.0, 0.55, 55)[:, None] * np.ones((1, 3))
+    ramp = np.linspace(0.0, 1.15, 64)[:, None] * np.ones((1, 3))
+    p = np.linspace(0.08, 1.0, 12)
+    primaries = []
+    for i in range(3):
+        for j in range(3):
+            if i == j:
+                continue
+            for v in p:
+                vec = np.zeros((len(p), 3))
+                vec[:, i] = v
+                vec[:, j] = v * (0.28 if i < j else 0.55)
+                primaries.append(vec)
+    warm = np.column_stack([
+        np.linspace(0.10, 0.95, 16),
+        np.linspace(0.07, 0.72, 16),
+        np.linspace(0.05, 0.55, 16),
+    ])
+    cool = np.column_stack([
+        np.linspace(0.08, 0.55, 12),
+        np.linspace(0.10, 0.68, 12),
+        np.linspace(0.12, 0.85, 12),
+    ])
     rng = np.random.default_rng(seed)
-    rand = (rng.random((900, 3)) ** 1.3) * 0.5
-    return np.vstack([cube, ramp, rand]).astype(np.float64)
+    rand = (rng.random((900, 3)) ** 1.25) * 0.95
+    return np.vstack([
+        cube, ramp, np.vstack(primaries), warm, cool, rand,
+    ]).astype(np.float64)
 
 
-def _load_iso_points(per_file: int = 600) -> np.ndarray:
+def _sample_files(per_file: int = 600, extra_per_file: int = 200) -> list[tuple[Path, int]]:
+    """内置 RAW 缓存 + 本地/自定义帧缓存（若存在）作为真实场景样本来源。"""
+    entries: list[tuple[Path, int]] = []
     cache_dir = C.builtin_cache_dir()
-    pts = []
     for name in _GRID_SAMPLE_NAMES:
         path = cache_dir / f"{name}_raw_linear.npz"
-        if not path.is_file():
+        if path.is_file():
+            entries.append((path, per_file))
+    extra_dir = C.studio_data_dir() / "frame_cache"
+    if extra_dir.is_dir():
+        for path in sorted(extra_dir.glob("*.npz"))[:8]:
+            entries.append((path, extra_per_file))
+    return entries
+
+
+def _sample_signature(entries: list[tuple[Path, int]]) -> str:
+    rows = []
+    for path, per_file in entries:
+        try:
+            st = path.stat()
+            rows.append((path.name, st.st_mtime_ns, st.st_size, per_file))
+        except OSError:
             continue
+    return hashlib.sha1(json.dumps(rows, separators=(",", ":")).encode()).hexdigest()[:16]
+
+
+def _load_iso_points(entries: list[tuple[Path, int]]) -> np.ndarray:
+    pts = []
+    for path, per_file in entries:
         try:
             arr = np.load(str(path))["arr"].reshape(-1, 3)
         except Exception:
@@ -71,21 +118,24 @@ def _load_iso_points(per_file: int = 600) -> np.ndarray:
 
 
 def _samples() -> dict:
-    """固定样本集与 train/tune/val 划分（懒加载缓存）。"""
+    """样本集与 train/tune/val 划分（内置缓存 + 本地/自定义帧缓存，懒加载并随文件变化刷新）。"""
     global _SAMPLE_CACHE
-    if _SAMPLE_CACHE is not None:
+    entries = _sample_files()
+    sig = _sample_signature(entries)
+    if _SAMPLE_CACHE is not None and _SAMPLE_CACHE.get("signature") == sig:
         return _SAMPLE_CACHE
     with _SAMPLE_LOCK:
-        if _SAMPLE_CACHE is not None:
+        if _SAMPLE_CACHE is not None and _SAMPLE_CACHE.get("signature") == sig:
             return _SAMPLE_CACHE
         syn = _make_synthetic()
-        iso = _load_iso_points()
+        iso = _load_iso_points(entries)
         xs = np.vstack([syn, iso]) if len(iso) else syn
         rng = np.random.default_rng(20261221)
         perm = rng.permutation(len(xs))
         n_train = int(len(xs) * 0.65)
         n_tune = int(len(xs) * 0.85)
         _SAMPLE_CACHE = {
+            "signature": sig,
             "x": xs,
             "train": perm[:n_train],
             "tune": perm[n_train:n_tune],
@@ -141,10 +191,12 @@ def _to8(norm: np.ndarray) -> np.ndarray:
 
 
 def _base_target(base_recipe: dict, xs: np.ndarray, adj: dict) -> np.ndarray:
-    """源 Look 机内默认渲染（uint8）→ 预调节。"""
-    out = _forward_recipe(base_recipe, xs)
-    base8 = _to8(out).astype(np.float64) / 255.0
-    return np.clip(PA.apply_pre_adjust(base8, adj), 0.0, 1.0)
+    """源 Look 机内默认渲染（浮点显示域）→ 预调节。
+
+    不先量化成 uint8，避免预调前先丢失暗部/高光精度；最终评估仍按 8-bit 输出计算 ΔE00。
+    """
+    out = np.clip(_forward_recipe(base_recipe, xs), 0.0, 1.0)
+    return np.clip(PA.apply_pre_adjust(out, adj), 0.0, 1.0)
 
 
 def _store_grid_for_blend(grid_eff: np.ndarray, blend: int) -> np.ndarray:
@@ -353,8 +405,9 @@ def bake_look(base_recipe: dict, adj: dict, meta: dict, refine: bool = True) -> 
         return {"recipe": recipe, "bake": bake}
 
     adj_json = json.dumps(norm_adj, sort_keys=True, separators=(",", ":"))
+    samples = _samples()
     key = (_visual_key(canon_base) + "|" + hashlib.sha256(adj_json.encode()).hexdigest()
-           + ("|full" if refine else "|fast"))
+           + ("|full" if refine else "|fast") + "|" + str(samples.get("signature", "")))
     with _CACHE_LOCK:
         cached = _CACHE.get(key)
         if cached is not None:
@@ -366,10 +419,10 @@ def bake_look(base_recipe: dict, adj: dict, meta: dict, refine: bool = True) -> 
             return {"recipe": recipe, "bake": bake_info}
 
     t0 = time.time()
-    samples = _samples()
     target = _base_target(canon_base, samples["x"], norm_adj)
     candidates = [("source-prefix", canon_base)]
-    if _needs_display_candidate(norm_adj):
+    # 快速交互预览只在强调整时评估显示域候选；最终高精度烘焙总是多试一个候选，按验证集取优。
+    if _needs_display_candidate(norm_adj) or refine:
         alt = _display_map_candidate(canon_base, norm_adj, base_meta)
         if alt is not None:
             candidates.append(("display-map", alt))
