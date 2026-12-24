@@ -121,6 +121,11 @@ def meta_from_summary(summary: dict, summary_path: Path, args) -> tuple[dict, di
         "license": str(manifest.get("license") or ""),
         "source_author": str(manifest.get("author") or manifest.get("profile_author") or ""),
         "input_chain": summary.get("chain") or {},
+        "chain_status": summary.get("chain_status") or EV.CHAIN_STATUS_TEMP,
+        "chain_revision": summary.get("chain_revision") or EV.CHAIN_REVISION_TEMP,
+        "requires_engineering_audit": bool(
+            summary.get("requires_engineering_audit", True)),
+        "audit_note": summary.get("audit_note") or EV.CHAIN_AUDIT_NOTE,
         "pipeline": {
             k: summary.get(k) for k in
             ("tool", "mode", "kind", "source", "style", "scale",
@@ -241,6 +246,9 @@ def run(args) -> int:
                 results.append(item)
                 continue
             evaluation = None
+            chain = summary.get("chain") or {}
+            if not isinstance(chain, dict):
+                chain = {}
             if not args.no_eval:
                 evaluation = None if args.force_eval else EV.load_latest_eval(
                     eval_root, subject_sha)
@@ -249,15 +257,14 @@ def run(args) -> int:
                 else:
                     try:
                         src = prepared["source_path"]
-                        domain = "display"
-                        chain = summary.get("chain") or {}
-                        if isinstance(chain, dict):
-                            domain = str(chain.get("cube_input") or "display")
+                        domain = str(chain.get("cube_input") or "display")
                         evaluation = EV.evaluate_recipe(
                             prepared["recipe"], look_id=lid, look_name=name,
                             meta=meta, source_path=str(src) if src else None,
                             input_domain=domain, config=cfg, out_root=eval_root,
-                            render_only=bool(args.render_only), terms=terms)
+                            render_only=bool(args.render_only), terms=terms,
+                            include_target=bool(args.with_target) and not bool(args.no_target),
+                            chain=chain)
                         item["eval"] = "evaluated"
                         item["eval_verdict"] = evaluation.get("verdict")
                         item["eval_score"] = evaluation.get("overall_score")
@@ -297,6 +304,11 @@ def run(args) -> int:
         "db": str(db_path),
         "eval_root": str(eval_root),
         "render_only": bool(args.render_only),
+        "include_target": bool(args.with_target) and not bool(args.no_target),
+        "chain_status": EV.CHAIN_STATUS_TEMP,
+        "chain_revision": EV.CHAIN_REVISION_TEMP,
+        "requires_engineering_audit": True,
+        "audit_note": EV.CHAIN_AUDIT_NOTE,
         "no_eval": bool(args.no_eval),
         "no_import": bool(args.no_import),
         "total": len(results),
@@ -324,6 +336,11 @@ def main(argv=None) -> int:
     ap.add_argument("--db", default=None, help="Studio SQLite 路径（默认 data/lut_library.db）")
     ap.add_argument("--eval-root", default=None, help="评价产物根目录")
     ap.add_argument("--eval-config", default=None, help="视觉模型配置 JSON")
+    ap.add_argument("--with-target", action="store_true",
+                    help="渲染 TARGET（仅 edit-base cube/DCP；raw DCP 需待 oracle 审计）；"
+                         "默认仅做 BEFORE+特征卡风格还原度评价")
+    ap.add_argument("--no-target", action="store_true",
+                    help="兼容旧参数：评价包不渲染 TARGET")
     ap.add_argument("--render-only", action="store_true",
                     help="只渲染评价包，不调用视觉模型 API")
     ap.add_argument("--no-eval", action="store_true", help="跳过 AI 评价")

@@ -30,12 +30,15 @@ from PIL import Image, ImageDraw
 from . import config as C
 from . import taxonomy as TAX
 
-RUBRIC_VERSION = "look-eval/2"
-PROMPT_VERSION = "look-eval-prompt/2"
+RUBRIC_VERSION = "look-eval/3"
+PROMPT_VERSION = "look-eval-prompt/3"
 EVAL_SET_VERSION = "eval_set_v1"
+CHAIN_STATUS_TEMP = "temporary_compromise"
+CHAIN_REVISION_TEMP = "temp-2026-12-24"
+CHAIN_AUDIT_NOTE = "当前输入链/评价链为临时妥协修正方案，后续必须重新做工程性审计（target oracle 统一、base 对齐、DCP raw oracle）"
 
 DIMENSIONS = [
-    ("identity_fidelity", "滤镜风格符合度", "对照特征卡/TARGET，LOOK 是否体现该滤镜正确的核心风格特征（不是画面自然就算对）"),
+    ("identity_fidelity", "滤镜风格符合度", "对照特征卡（TARGET 仅作辅助参考，不得当唯一真值），LOOK 是否体现该滤镜正确的核心风格特征（不是画面自然就算对）"),
     ("effect_strength", "滤镜效果强度与方向", "相对 BEFORE，应有变化是否出现、方向是否正确、强度是否过弱/过强；与原图几乎无差别应低分"),
     ("skin_tone", "肤色", "成片肤色是否自然、是否明显偏色（仅评价成片质量）"),
     ("highlight_rolloff", "高光过渡", "高光过渡是否自然、有无硬切或细节丢失"),
@@ -55,7 +58,7 @@ CRITICAL_FLAGS = frozenset({
 WARN_FLAGS = frozenset({
     "effect_too_weak", "effect_too_strong", "unexpected_color_shift",
     "wrong_color_cast", "skin_issue", "highlight_clipping", "shadow_crush",
-    "banding", "halo", "neutral_tint", "target_mismatch",
+    "banding", "halo", "neutral_tint", "target_mismatch", "target_suspicious",
 })
 VERDICTS = ("pass", "warn", "fail", "review_required")
 
@@ -215,6 +218,25 @@ def _apply_cube_domain(table, input_domain: str, before_u8: np.ndarray,
         out = apply_cube_chunked(orig.reshape(-1, 3), size, dmin, dmax, cube)
         disp = out.reshape(h, w, 3)
     return np.clip(disp * 255.0 + 0.5, 0, 255).astype(np.uint8)
+
+
+def _load_edit_u8(preview_u8: np.ndarray, raw_npz: Path | None) -> np.ndarray | None:
+    """加载与训练 display+edit / DCP edit 同口径的 Edit 4.1 显示缓存。"""
+    if raw_npz is None:
+        return None
+    p = Path(raw_npz)
+    edit_path = p.with_name(p.stem + "_edit14.npy")
+    if not edit_path.is_file():
+        return None
+    try:
+        arr = np.asarray(np.load(str(edit_path)), dtype=np.float32)
+        arr = np.clip(arr / np.float32(16383.0), 0.0, 1.0)
+        if arr.shape[:2] != preview_u8.shape[:2]:
+            from .preview import _resize_rgb
+            arr = _resize_rgb(arr, preview_u8.shape[1], preview_u8.shape[0])
+        return np.clip(arr * 255.0 + 0.5, 0, 255).astype(np.uint8)
+    except Exception:
+        return None
 
 
 def _render_dcp_target_u8(source_path: Path, before_u8: np.ndarray,
@@ -377,7 +399,9 @@ def render_eval_pack(recipe: dict, *, look_id: str, look_name: str,
                      input_domain: str = "display",
                      out_root: str | Path | None = None,
                      frame_limit: int | None = None,
-                     terms: list[dict] | None = None) -> dict:
+                     terms: list[dict] | None = None,
+                     include_target: bool = True,
+                     chain: dict | None = None) -> dict:
     """渲染固定评价帧集，返回 manifest（同时落盘图像与 manifest.json）。"""
     from . import look_edit as LE
     canon = LE.canonical_recipe(recipe)
@@ -398,14 +422,45 @@ def render_eval_pack(recipe: dict, *, look_id: str, look_name: str,
     if source_path:
         p = Path(source_path)
         source_fmt = p.suffix.lstrip(".").lower()
+    chain = dict(chain or {})
+    chain_kind = str(chain.get("kind") or "")
+    cube_base = str(chain.get("cube_base") or "")
+    dcp_base = str(chain.get("dcp_base") or "")
+    # 训练链 display+edit cube 与 edit DCP 的 BEFORE/TARGET 必须使用 Edit 4.1
+    # 显示基准，不能混用 preview.png；raw DCP 的 canonical oracle 尚未接入，
+    # 临时方案中禁用其 TARGET，后续工程化审计必须补齐。
+    edit_base = ((chain_kind == "cube" and cube_base == "edit")
+                 or (chain_kind == "dcp" and dcp_base == "edit"))
+    target_enabled = bool(include_target)
+    target_status = "included"
+    # 单一 canonical target oracle 尚未建立（inputs 审计 item 6）：
+    # 未显式标记 oracle_verified 的链一律禁用评价 TARGET，避免评价端
+    # 另起一套 target 实现造成基准漂移；待 oracle 固化后凭 chain_hash 开启。
+    if target_enabled and not chain.get("oracle_verified"):
+        target_enabled = False
+        target_status = "disabled_unverified_oracle"
+    elif target_enabled and chain_kind == "dcp" and dcp_base == "raw":
+        target_enabled = False
+        target_status = "disabled_unverified_raw_dcp_oracle"
+    elif not target_enabled:
+        target_status = "disabled_no_target"
+    before_base = "preview"
     rendered_rows = []
     frame_records = []
     for fr in frames:
-        before_u8 = _load_rgb_u8(fr["preview"])
+        preview_u8 = _load_rgb_u8(fr["preview"])
+        before_u8 = preview_u8
+        if edit_base:
+            edit_u8 = _load_edit_u8(preview_u8, fr["raw_linear"])
+            if edit_u8 is not None:
+                before_u8 = edit_u8
+                before_base = "edit14"
         look_u8 = _render_look_u8(canon, fr["raw_linear"])
-        target_u8 = _render_target_u8(source_path, source_fmt, input_domain,
-                                      before_u8, fr["raw_linear"], terms=terms,
-                                      frame_id=f"builtin:{Path(fr['arw']).name}")
+        target_u8 = None
+        if target_enabled:
+            target_u8 = _render_target_u8(source_path, source_fmt, input_domain,
+                                          before_u8, fr["raw_linear"], terms=terms,
+                                          frame_id=f"builtin:{Path(fr['arw']).name}")
         row = {"id": fr["id"], "before": before_u8, "look": look_u8,
                "target": target_u8}
         rendered_rows.append(row)
@@ -457,6 +512,15 @@ def render_eval_pack(recipe: dict, *, look_id: str, look_name: str,
             "input_domain": input_domain if source_fmt == "cube" else "",
         },
         "eval_set_version": EVAL_SET_VERSION,
+        "include_target": bool(include_target),
+        "target_status": target_status,
+        "before_base": before_base,
+        "chain_status": str(chain.get("chain_status") or CHAIN_STATUS_TEMP),
+        "chain_revision": str(chain.get("chain_revision") or CHAIN_REVISION_TEMP),
+        "requires_engineering_audit": bool(
+            chain.get("requires_engineering_audit", True)),
+        "audit_note": str(chain.get("audit_note") or CHAIN_AUDIT_NOTE),
+        "chain": chain,
         "frames": frame_records,
         "contact_sheet": contact_rel,
         "crop_sheet": crop_rel,
@@ -528,8 +592,10 @@ def build_prompt(manifest: dict, normalized: dict, terms: list[dict] | None = No
     frame_ids = ", ".join(f["id"] for f in frames)
     has_target = any((f.get("images") or {}).get("target") for f in frames)
     target_note = (
-        "本评价包包含 TARGET（该滤镜的参考目标渲染）：风格判断优先看 LOOK 相对 TARGET "
-        "在影调、色彩、肤色、对比和特征方向上的接近程度。"
+        "本评价包包含 TARGET（该滤镜的参考目标渲染）：TARGET 只是辅助参考，不是绝对真值。"
+        "必须先检查 TARGET 本身是否符合特征卡；若 TARGET 明显违背特征卡或出现异常偏色/伪影，"
+        "必须标记 target_suspicious，并降低对 TARGET 的依赖，风格判断以 BEFORE+特征卡为主。"
+        "若提供 fit_to_target_score，它只表示 LOOK 与 TARGET 的接近度，不得替代 style_score。"
         if has_target else
         "本评价包没有 TARGET：风格判断必须以 BEFORE 为基线、以上述特征卡为预期方向，"
         "检查 LOOK 相对 BEFORE 是否真的产生了特征卡描述的变化，以及变化方向/强度是否正确。")
@@ -564,7 +630,8 @@ A. 成片质量（quality_score，1-5）：只看 LOOK 作为一张成片的完�
    - 如果 LOOK 画面本身存在明显偏色、肤色崩坏、过曝/死黑、伪影等，必须如实扣分并写入 flags。
 
 B. 滤镜风格还原（style_score，1-5）：只看 LOOK 是否体现该滤镜应有的正确风格特征。
-   - 必须以 BEFORE 为基线比较 LOOK 的实际变化，再对照风格特征卡（有 TARGET 时优先对照 TARGET）。
+   - 必须以 BEFORE 为基线比较 LOOK 的实际变化，再对照风格特征卡；TARGET 仅作辅助参考，
+     若 TARGET 与特征卡矛盾则标记 target_suspicious，不得用“像 TARGET”替代“符合特征卡”。
    - 判断三件事：① 特征卡要求的变化是否出现；② 方向是否正确；③ 强度是否合适（过弱/过强）。
    - 若 LOOK 与 BEFORE 几乎没有可见差别，或变化方向与特征卡相反/无关，即使画面看起来“自然干净”，
      identity_fidelity 和 effect_strength 也必须给低分，并标记 effect_too_weak / effect_missing /
@@ -748,6 +815,7 @@ def normalize_eval_result(raw: dict, *, cfg: dict, subject_sha: str,
     style_score = _clamp_score(raw.get("style_score"))
     if style_score is None and style_parts:
         style_score = round(sum(style_parts) / len(style_parts), 2)
+    fit_to_target_score = _clamp_score(raw.get("fit_to_target_score"))
 
     overall = _clamp_score(raw.get("overall_score", raw.get("overall")))
     if quality_score is not None and style_score is not None:
@@ -813,6 +881,8 @@ def normalize_eval_result(raw: dict, *, cfg: dict, subject_sha: str,
         "rubric_version": cfg.get("rubric_version") or RUBRIC_VERSION,
         "quality_score": quality_score,
         "style_score": style_score,
+        "style_fidelity_score": style_score,
+        "fit_to_target_score": fit_to_target_score,
         "overall_score": overall,
         "verdict": verdict,
         "dimensions": dims,
@@ -832,11 +902,14 @@ def evaluate_recipe(recipe: dict, *, look_id: str, look_name: str,
                     render_only: bool = False,
                     fake_response: dict | None = None,
                     terms: list[dict] | None = None,
-                    frame_limit: int | None = None) -> dict:
+                    frame_limit: int | None = None,
+                    include_target: bool = True,
+                    chain: dict | None = None) -> dict:
     """渲染评价包并调用视觉模型；返回可直接入库的评价记录。
 
     render_only=True 只生成评价渲染包，不调用 API（用于离线检查/测试）。
     fake_response 注入模拟模型 JSON（测试用）。
+    include_target=False 时评价包只含 BEFORE/LOOK，风格评价按特征卡 + BEFORE 基线进行。
     """
     if isinstance(config, dict):
         cfg = {**DEFAULT_CONFIG, **config}
@@ -847,7 +920,8 @@ def evaluate_recipe(recipe: dict, *, look_id: str, look_name: str,
     pack = render_eval_pack(
         recipe, look_id=look_id, look_name=look_name, meta=meta,
         source_path=source_path, input_domain=input_domain,
-        out_root=out_root, frame_limit=frame_limit, terms=terms)
+        out_root=out_root, frame_limit=frame_limit, terms=terms,
+        include_target=include_target, chain=chain)
     out_dir = Path(pack["out_dir"])
     manifest = pack["manifest"]
     normalized = pack["normalized"]
@@ -871,6 +945,16 @@ def evaluate_recipe(recipe: dict, *, look_id: str, look_name: str,
             "files": manifest.get("files"),
         },
         "eval_dir": str(out_dir),
+        "eval_mode": ("target_aux_style_fidelity"
+                      if any((f.get("images") or {}).get("target")
+                             for f in manifest.get("frames") or [])
+                      else "style_fidelity_only"),
+        "target_status": manifest.get("target_status") or "disabled_no_target",
+        "chain_status": manifest.get("chain_status") or CHAIN_STATUS_TEMP,
+        "chain_revision": manifest.get("chain_revision") or CHAIN_REVISION_TEMP,
+        "requires_engineering_audit": bool(
+            manifest.get("requires_engineering_audit", True)),
+        "audit_note": manifest.get("audit_note") or CHAIN_AUDIT_NOTE,
         "created_at": _now(),
     }
     if render_only and fake_response is None:
@@ -896,6 +980,9 @@ def evaluate_recipe(recipe: dict, *, look_id: str, look_name: str,
                                      subject_sha=pack["subject_sha256"])
         result.update(norm)
         result["status"] = "evaluated"
+        result["target_sanity"] = parsed.get("target_sanity")
+        if "target_suspicious" in [str(f).lower() for f in (norm.get("flags") or [])]:
+            result["target_status"] = "suspicious"
         result["raw_response"] = raw_resp
         result["subject"] = {
             "look_id": look_id, "look_name": look_name,

@@ -91,6 +91,9 @@ CREATE TABLE IF NOT EXISTS look_provenance (
     input_chain_json  TEXT,
     pipeline_json     TEXT,
     fit_summary_json  TEXT,
+    chain_status      TEXT    NOT NULL DEFAULT 'temporary_compromise',
+    chain_revision    TEXT    NOT NULL DEFAULT 'temp-2026-12-24',
+    requires_engineering_audit INTEGER NOT NULL DEFAULT 1,
     description       TEXT    NOT NULL DEFAULT '',
     created_at        TEXT    NOT NULL
 );
@@ -114,6 +117,8 @@ CREATE TABLE IF NOT EXISTS evaluations (
     rubric_version       TEXT    NOT NULL DEFAULT '',
     quality_score        REAL,
     style_score          REAL,
+    style_fidelity_score REAL,
+    fit_to_target_score  REAL,
     overall_score        REAL,
     verdict              TEXT    NOT NULL DEFAULT '',
     dimensions_json      TEXT,
@@ -124,6 +129,12 @@ CREATE TABLE IF NOT EXISTS evaluations (
     metrics_json         TEXT,
     raw_response_json    TEXT,
     eval_dir             TEXT    NOT NULL DEFAULT '',
+    eval_mode            TEXT    NOT NULL DEFAULT '',
+    target_status        TEXT    NOT NULL DEFAULT '',
+    target_sanity_json   TEXT,
+    chain_status         TEXT    NOT NULL DEFAULT 'temporary_compromise',
+    chain_revision       TEXT    NOT NULL DEFAULT 'temp-2026-12-24',
+    requires_engineering_audit INTEGER NOT NULL DEFAULT 1,
     created_at           TEXT    NOT NULL,
     accepted             INTEGER NOT NULL DEFAULT 0,
     is_override          INTEGER NOT NULL DEFAULT 0,
@@ -173,9 +184,26 @@ class Store:
             for table, column, ddl in (
                     ("look_provenance", "description", "TEXT NOT NULL DEFAULT ''"),
                     ("look_provenance", "look_type", "TEXT NOT NULL DEFAULT ''"),
+                    ("look_provenance", "chain_status",
+                     "TEXT NOT NULL DEFAULT 'temporary_compromise'"),
+                    ("look_provenance", "chain_revision",
+                     "TEXT NOT NULL DEFAULT 'temp-2026-12-24'"),
+                    ("look_provenance", "requires_engineering_audit",
+                     "INTEGER NOT NULL DEFAULT 1"),
                     ("evaluations", "eval_dir", "TEXT NOT NULL DEFAULT ''"),
                     ("evaluations", "quality_score", "REAL"),
-                    ("evaluations", "style_score", "REAL")):
+                    ("evaluations", "style_score", "REAL"),
+                    ("evaluations", "style_fidelity_score", "REAL"),
+                    ("evaluations", "fit_to_target_score", "REAL"),
+                    ("evaluations", "eval_mode", "TEXT NOT NULL DEFAULT ''"),
+                    ("evaluations", "target_status", "TEXT NOT NULL DEFAULT ''"),
+                    ("evaluations", "target_sanity_json", "TEXT"),
+                    ("evaluations", "chain_status",
+                     "TEXT NOT NULL DEFAULT 'temporary_compromise'"),
+                    ("evaluations", "chain_revision",
+                     "TEXT NOT NULL DEFAULT 'temp-2026-12-24'"),
+                    ("evaluations", "requires_engineering_audit",
+                     "INTEGER NOT NULL DEFAULT 1")):
                 tcols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
                 if tcols and column not in tcols:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
@@ -412,8 +440,9 @@ class Store:
                    look_db_id, canonical_key, brand_term_id, family_term_id, variant,
                    look_type, source_form, source_vendor, source_author, source_url,
                    license, source_filename, source_sha256, input_chain_json,
-                   pipeline_json, fit_summary_json, description, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   pipeline_json, fit_summary_json, chain_status, chain_revision,
+                   requires_engineering_audit, description, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (look_db_id, norm.get("canonical_key") or "", brand_id, family_id,
              norm.get("variant") or "", norm.get("look_type") or "",
              prov.get("source_form") or "", prov.get("source_vendor") or "",
@@ -423,6 +452,9 @@ class Store:
              _json_dumps(prov.get("input_chain")),
              _json_dumps(prov.get("pipeline")),
              _json_dumps(prov.get("fit_summary")),
+             prov.get("chain_status") or "temporary_compromise",
+             prov.get("chain_revision") or "temp-2026-12-24",
+             1 if prov.get("requires_engineering_audit", True) else 0,
              prov.get("description") or norm.get("description") or "",
              _now()))
         conn.execute("DELETE FROM look_tags WHERE look_db_id = ?", (look_db_id,))
@@ -499,21 +531,41 @@ class Store:
             style = None if style is None else float(style)
         except (TypeError, ValueError):
             style = None
+        def _num(key):
+            val = rec.get(key)
+            try:
+                return None if val is None else float(val)
+            except (TypeError, ValueError):
+                return None
+        style_fidelity = _num("style_fidelity_score")
+        if style_fidelity is None:
+            style_fidelity = style
+        fit_target = _num("fit_to_target_score")
         cur = conn.execute(
             """INSERT INTO evaluations (
                    look_db_id, pack_id, canonical_key, subject_sha256, eval_kind,
                    eval_set_version, model, prompt_version, rubric_version,
-                   quality_score, style_score, overall_score, verdict,
+                   quality_score, style_score, style_fidelity_score, fit_to_target_score,
+                   overall_score, verdict,
                    dimensions_json, expected_traits_json,
                    flags_json, summary, assets_json, metrics_json, raw_response_json,
-                   eval_dir, created_at, accepted)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   eval_dir, eval_mode, target_status, target_sanity_json,
+                   chain_status, chain_revision, requires_engineering_audit,
+                   created_at, accepted)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (look_db_id, pack_id, canonical_key, sha, eval_kind, set_v, model,
-             prompt_v, rubric_v, quality, style, overall, str(rec.get("verdict") or ""),
+             prompt_v, rubric_v, quality, style, style_fidelity, fit_target,
+             overall, str(rec.get("verdict") or ""),
              _json_dumps(dimensions), _json_dumps(expected), _json_dumps(flags),
              str(rec.get("summary") or ""), _json_dumps(assets),
              _json_dumps(metrics), _json_dumps(raw),
              str(rec.get("eval_dir") or rec.get("dir") or ""),
+             str(rec.get("eval_mode") or ""),
+             str(rec.get("target_status") or ""),
+             _json_dumps(rec.get("target_sanity")),
+             str(rec.get("chain_status") or "temporary_compromise"),
+             str(rec.get("chain_revision") or "temp-2026-12-24"),
+             1 if rec.get("requires_engineering_audit", True) else 0,
              str(rec.get("created_at") or _now()),
              int(bool(rec.get("accepted")))))
         eval_id = int(cur.lastrowid)

@@ -1,5 +1,11 @@
 # A7C LUT Studio
 
+> [!WARNING]
+> **处理链临时妥协修正声明（`temp-2026-12-24`）**
+> 当前输入链与 AI 评价链为临时妥协修正方案：跨机型 DCP 已按 ForwardMatrix 分流到 `base_dcp`/bridge port，cube `display+edit` 评价 BEFORE/TARGET 已临时改用 `edit14` 基准，AI 评价默认仅做 `style_fidelity`（BEFORE+特征卡，无 TARGET）；raw DCP 的 target oracle 尚未接入，TARGET 模式已禁用。
+> 所有 fit 摘要、数据库溯源/评价记录（`chain_status=temporary_compromise`、`requires_engineering_audit=1`、`chain_revision=temp-2026-12-24`）与评价 manifest 均带此标记。
+> **后续必须重新做一次工程性审计**：统一 target oracle、对齐所有 base/cube/DCP 链、实现 raw DCP oracle、逐源物理验证；在审计完成前不得把当前链当作最终生产口径。
+
 **面向 Sony A7C（ILCE-7C）的本地 LUT 工作台** —— 把 Look 套到你的照片上即时对比，管理本地包库，按槽位顺序组包，并直接推送到相机 SD 卡。
 
 全部运行在本机：Python 服务 + 浏览器，不依赖云端、不登录账号；只有你明确点击「上传 / 推送 / 删除」时才会写入相机。
