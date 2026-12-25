@@ -9,6 +9,7 @@ const TITLES = {
   '/preview': '预览工作台',
   '/studio': '滤镜工坊',
   '/camera': '相机',
+  '/photos': '照片接收',
   '/library': '素材库',
   '/build': '组包',
 }

@@ -7,6 +7,7 @@ import {
   IconChevronLeft,
   IconChevronRight,
   IconInfo,
+  IconDownload,
   IconLayers,
   IconLibrary,
   IconSliders,
@@ -19,6 +20,7 @@ const NAV = [
   { to: '/preview', label: '预览工作台', hint: '渲染与对比', Icon: IconSliders },
   { to: '/studio', label: '滤镜工坊', hint: 'LUT 制作', Icon: IconWand },
   { to: '/camera', label: '相机', hint: '7790 包管理', Icon: IconCamera },
+  { to: '/photos', label: '照片接收', hint: 'DLNA 图库下载', Icon: IconDownload },
   { to: '/library', label: '素材库', hint: '包与 Look', Icon: IconLibrary },
   { to: '/build', label: '组包', hint: '生成 v2 包', Icon: IconLayers },
 ]

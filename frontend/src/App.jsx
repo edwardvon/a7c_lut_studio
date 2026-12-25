@@ -14,6 +14,7 @@ import StudioPage from './pages/StudioPage.jsx'
 import LookTunePage from './pages/LookTunePage.jsx'
 import LookApprovePage from './pages/LookApprovePage.jsx'
 import CameraPage from './pages/CameraPage.jsx'
+import PhotoReceivePage from './pages/PhotoReceivePage.jsx'
 import LibraryPage from './pages/LibraryPage.jsx'
 import BuildPage from './pages/BuildPage.jsx'
 
@@ -69,6 +70,7 @@ function Shell() {
             <Route path="/studio/look/:draftId" element={<LookTunePage onOpenNav={() => setNavOpen(true)} />} />
             <Route path="/studio/look/:draftId/approve" element={<LookApprovePage onOpenNav={() => setNavOpen(true)} />} />
             <Route path="/camera" element={<CameraPage />} />
+            <Route path="/photos" element={<PhotoReceivePage />} />
             <Route path="/library" element={<LibraryPage />} />
             <Route path="/build" element={<BuildPage />} />
             <Route path="*" element={<Navigate to="/preview" replace />} />

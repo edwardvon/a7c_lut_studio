@@ -61,6 +61,14 @@
 - SD 包列表：有效 / 无效 / 旧版 / 当前使用一目了然；支持详情弹窗（逐个 Look 查看默认参数、网格、coef24、v2 标记）与删除确认（当前包删除会提示回落规则）。
 - 预览与素材库操作完全不接触相机；只有本页的上传、删除以及组包页的「推送到相机」会写入相机。
 
+### 照片接收 · DLNA 图库下载
+
+- 相机菜单进入「发送到智能手机 / Send to Smartphone」模式并开启热点，电脑连接相机 Wi-Fi 后，在「照片接收」页输入相机地址（默认 `192.168.122.1:64321`）连接 DLNA MediaServer；该模式与 7790 包管理 / PC Remote 互斥，连接相机热点时电脑会暂时断网。
+- 连接后递归扫描 `PhotoRoot` 日期目录，显示照片缩略图、日期、尺寸与文件大小；支持**按日期筛选**、文件名搜索、多选与批量下载。同一张照片的 JPG / RAW（相机枚举出独立 ARW 条目，或由 `ORG_*.JPG` 推导）合并为一张卡片，图库默认只展示 JPG。
+- 批量下载：默认按 JPG 打包 ZIP，也可切换 RAW 或 JPG + RAW；后台线程流式下载并写 ZIP，前端显示当前文件、文件计数与字节进度，完成后自动触发保存（也可手动点「保存 ZIP」）；单张卡片也支持直接下载 JPG / RAW。
+- RAW（`.ARW`）下载依赖相机侧 DLNA RAW 补丁。连接时后端会校验：优先探测枚举出的 ARW 链接；若枚举中没有 RAW 链接，再抽取最多 3 张照片探测推导的 ARW 地址（检查 HTTP 状态与 TIFF 文件头）。探测通过才启用 RAW；全部失败则返回 `raw_supported=false`，前端将 RAW / JPG+RAW 格式与卡片 RAW 按钮置灰，并显示不可用原因提示。缩略图与原图下载均由本地后端代理，不向前端暴露相机资源 URL。
+- 本页只读取相机图库，不删除或写入相机；批量 ZIP 临时保存在 `tmp/photo_downloads/`，仅保留最近任务并在启动时清理过期文件。
+
 ### 素材库 · 本地 SQLite 包库
 
 ![素材库](docs/screenshots/library.png)
@@ -165,6 +173,7 @@ a7c_lut_studio/
 │  ├─ arw_decode.py        内置 A7C ARW 相机线性域解码（SR2 标签、白平衡、块平均 / 全分辨率去马赛克）
 │  ├─ arw_worker.py        ARW 解码子进程（调用内置解码器，需 rawpy）
 │  ├─ hd_render_worker.py  高清导出子进程（原分辨率分块渲染单 Look PNG）
+│  ├─ photo_dlna.py        照片接收：DLNA 图库浏览/日期合并、缩略图代理、单张与批量 ZIP 下载任务
 │  ├─ studio/              滤镜工坊后端（草稿、导入校验、预览、拟合、Look 微调、入库）
 │  │  ├─ taxonomy.py       规范词表与元信息归一（英文规范键 + 中文别名、标签/特征）
 │  │  └─ look_eval.py      AI 评价渲染包、视觉模型 API 客户端与评分校验
@@ -195,6 +204,7 @@ a7c_lut_studio/
 - 批量流水线：`python -B scripts/lut_batch.py --fit-root ../a7c_custom_lut/tmp/train_look` 扫描 `fit_summary.json`，渲染评价包、调用视觉模型并规范化入库；`--render-only` 只渲染不调用 API，`--no-eval` / `--no-import` / `--dry-run` 可按需裁剪步骤，汇总写 `tmp/lut_batch_summary.json`。
 - 浏览器 localStorage：
   - 相机连接信息：`lutpc.cam.ip` / `lutpc.cam.port` / `lutpc.cam.token`
+  - 照片接收 DLNA 地址：`lutstudio.photos.conn`（host / port）
   - 组包清单：`lutstudio.build.cart`
   - 侧边栏收起状态：`lutstudio.sidebar.collapsed`
 - 相机写操作只在界面明确确认后发生；服务本身没有登录鉴权，监听 `0.0.0.0` 时请只在可信网络使用。
@@ -202,10 +212,10 @@ a7c_lut_studio/
 ## 测试
 
 ```powershell
-python -m unittest tests.test_studio tests.test_platform tests.test_m1 tests.test_look_tune tests.test_look_eval_metadata -v
+python -m unittest tests.test_studio tests.test_platform tests.test_m1 tests.test_look_tune tests.test_look_eval_metadata tests.test_photo_dlna -v
 ```
 
-覆盖包解析 / 短码 / v1 升 v2、SQLite 入库与删除、组包、JPG 渲染与 inverse-ST 还原、多 Look 渲染、HTTP 路由（含 SPA 回退、导入、组包、预览、下载），以及规范词表别名归一、溯源/标签/评价表写入与过滤、评价渲染包与视觉模型请求构造、草稿评价与规范化入库流程。测试使用 `tmp/` 下的临时数据库并在结束时清理，不会读写 `data/lut_library.db`。
+覆盖包解析 / 短码 / v1 升 v2、SQLite 入库与删除、组包、JPG 渲染与 inverse-ST 还原、多 Look 渲染、HTTP 路由（含 SPA 回退、导入、组包、预览、下载），以及规范词表别名归一、溯源/标签/评价表写入与过滤、评价渲染包与视觉模型请求构造、草稿评价与规范化入库流程；照片接收用本地假 DLNA MediaServer 验证图库扫描、日期回退、JPG/ARW 合并、缩略图代理、单张下载与 JPG/RAW/双格式 ZIP 批量任务。测试使用 `tmp/` 下的临时数据库并在结束时清理，不会读写 `data/lut_library.db`。
 
 ---
 

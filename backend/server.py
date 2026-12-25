@@ -18,6 +18,7 @@ import re
 import sys
 import threading
 import time
+import urllib.error
 import uuid
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,6 +30,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import bundle as B  # noqa: E402
+import photo_dlna as PD  # noqa: E402
 import render as R  # noqa: E402
 import store as S  # noqa: E402
 from studio.errors import StudioError  # noqa: E402
@@ -37,6 +39,9 @@ from studio.service import StudioService  # noqa: E402
 PROJECT_ROOT = HERE.parent
 STATIC_DIR = PROJECT_ROOT / "static"
 DEFAULT_DB = PROJECT_ROOT / "data" / "lut_library.db"
+# 照片接收（DLNA）：相机 Send to Smartphone 热点默认地址
+PHOTO_DLNA_HOST = PD.DEFAULT_HOST
+PHOTO_DLNA_PORT = PD.DEFAULT_PORT
 # 内置预览图：梳理 assets/ 下的 *.arw，预处理产物统一放在 assets/previews/
 BUILTIN_DIR = Path(os.environ.get("LUT_STUDIO_BUILTIN_DIR", "").strip()
                    or (PROJECT_ROOT / "assets"))
@@ -220,6 +225,33 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, "bad_request", "请求体不完整")
         return data
 
+    def _read_json_body(self) -> dict:
+        body = self._read_body(MAX_JSON_BYTES)
+        try:
+            req = json.loads(body.decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ApiError(400, "bad_request", f"JSON 解析失败: {exc}") from exc
+        if not isinstance(req, dict):
+            raise ApiError(400, "bad_request", "请求体必须是 JSON 对象")
+        return req
+
+    def _attachment_disposition(self, filename: str) -> str:
+        safe = "".join(c for c in str(filename or "") if c not in '\\/:*?"<>|\r\n') or "download"
+        ascii_name = safe.encode("ascii", "ignore").decode() or "download"
+        return f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{quote(safe)}'
+
+    def _photo_error(self, exc: PD.PhotoError):
+        status = {
+            "bad_request": 400,
+            "no_files": 400,
+            "too_many": 400,
+            "not_found": 404,
+            "no_file": 404,
+            "no_thumbnail": 404,
+            "too_large": 413,
+        }.get(exc.code, 502)
+        raise ApiError(status, exc.code, exc.message) from exc
+
     # ---------------- 路由 ----------------
     def do_GET(self):  # noqa: N802
         try:
@@ -344,6 +376,28 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/library/taxonomy":
             facet = parse_qs(parts.query).get("facet", [None])[0]
             return self._json(200, {"ok": True, "terms": self.server.store.list_taxonomy(facet)})
+        if path == "/api/photos/library":
+            payload = self.server.photo_state.library_payload()
+            return self._json(200, {"ok": True, **payload})
+        if path.startswith("/api/photos/download/"):
+            segs = [s for s in path[len("/api/photos/download/"):].split("/") if s]
+            if len(segs) == 1:
+                try:
+                    job = self.server.photo_state.job_payload(segs[0])
+                except PD.PhotoError as exc:
+                    self._photo_error(exc)
+                return self._json(200, {"ok": True, "job": job})
+            if len(segs) == 2 and segs[1] == "file":
+                return self._photo_job_file(segs[0])
+            raise ApiError(404, "not_found", "接口不存在")
+        if path.startswith("/api/photos/"):
+            segs = [s for s in path[len("/api/photos/"):].split("/") if s]
+            if len(segs) == 2 and segs[1] == "thumb":
+                return self._photo_thumb(unquote(segs[0]))
+            if len(segs) == 2 and segs[1] == "download":
+                fmt = parse_qs(parts.query).get("format", ["jpg"])[0]
+                return self._photo_single_download(unquote(segs[0]), fmt)
+            raise ApiError(404, "not_found", "接口不存在")
         if path.startswith("/api/library/evaluations/"):
             segs = [s for s in path[len("/api/library/evaluations/"):].strip("/").split("/") if s]
             if len(segs) == 1 and segs[0].isdigit():
@@ -431,6 +485,19 @@ class Handler(BaseHTTPRequestHandler):
             return self._render_hd(parts.query)
         if path == "/api/render/original":
             return self._render_original(parts.query)
+        if path == "/api/photos/connect":
+            return self._photo_connect()
+        if path == "/api/photos/disconnect":
+            if self.headers.get("Content-Length"):
+                self._read_body(MAX_JSON_BYTES)
+            return self._json(200, {"ok": True, **self.server.photo_state.disconnect()})
+        if path == "/api/photos/download":
+            req = self._read_json_body()
+            try:
+                job = self.server.photo_state.start_download(req.get("ids"), req.get("format", "jpg"))
+            except PD.PhotoError as exc:
+                self._photo_error(exc)
+            return self._json(200, {"ok": True, "job": job})
         if path == "/api/studio/import":
             filename = parse_qs(parts.query).get("filename", [""])[0]
             data = self._read_body(MAX_STUDIO_IMPORT_BYTES)
@@ -823,6 +890,109 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(404, "not_found", str(exc)) from exc
         return looks
 
+    # ---------------- 照片接收（DLNA） ----------------
+    def _photo_connect(self):
+        req = self._read_json_body()
+        raw_host = req.get("host")
+        host = str(raw_host).strip() if raw_host is not None and str(raw_host).strip() else PHOTO_DLNA_HOST
+        if len(host) > 253 or not re.match(r"^[A-Za-z0-9][A-Za-z0-9.\-:]*$", host):
+            raise ApiError(400, "bad_request", "相机地址不合法")
+        raw_port = req.get("port", PHOTO_DLNA_PORT)
+        if raw_port is None or raw_port == "":
+            raw_port = PHOTO_DLNA_PORT
+        try:
+            port = int(raw_port)
+        except (TypeError, ValueError) as exc:
+            raise ApiError(400, "bad_request", "端口必须是整数") from exc
+        if not 1 <= port <= 65535:
+            raise ApiError(400, "bad_request", "端口超出范围")
+        try:
+            payload = self.server.photo_state.connect(host, port)
+        except PD.PhotoError as exc:
+            self._photo_error(exc)
+        return self._json(200, {"ok": True, **payload})
+
+    def _photo_thumb(self, photo_id: str):
+        try:
+            data = self.server.photo_state.thumb_bytes(photo_id)
+        except PD.PhotoError as exc:
+            self._photo_error(exc)
+        self._send(200, data, "image/jpeg", {"Cache-Control": "private, max-age=3600"})
+
+    def _photo_single_download(self, photo_id: str, fmt: str):
+        try:
+            info = self.server.photo_state.download_info(photo_id, fmt)
+        except PD.PhotoError as exc:
+            self._photo_error(exc)
+        try:
+            resp = PD._open_url(info["url"], timeout=90.0)
+        except urllib.error.HTTPError as exc:
+            msg = f"相机返回 HTTP {exc.code}"
+            if (fmt or "").lower() == "raw" and exc.code in (403, 404):
+                msg += "（RAW 下载需相机侧 DLNA RAW 补丁）"
+            raise ApiError(502, "dlna_download", msg) from exc
+        except OSError as exc:
+            raise ApiError(502, "dlna_unreachable", f"连接相机失败：{exc}") from exc
+        try:
+            status = getattr(resp, "status", None) or resp.getcode()
+            if status != 200:
+                raise ApiError(502, "dlna_download", f"相机返回 HTTP {status}")
+            headers = {k.lower(): v for k, v in resp.headers.items()}
+            length = headers.get("content-length")
+            self.send_response(200)
+            self.send_header("Content-Type", info["content_type"])
+            if length and length.isdigit():
+                self.send_header("Content-Length", length)
+            else:
+                self.send_header("Connection", "close")
+                self.close_connection = True
+            self.send_header("Content-Disposition", self._attachment_disposition(info["filename"]))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+        finally:
+            try:
+                resp.close()
+            except OSError:
+                pass
+
+    def _photo_job_file(self, job_id: str):
+        try:
+            path, filename = self.server.photo_state.job_file(job_id)
+        except PD.PhotoError as exc:
+            self._photo_error(exc)
+        try:
+            size = path.stat().st_size
+        except OSError as exc:
+            raise ApiError(404, "not_found", "下载文件不存在") from exc
+        self.send_response(200)
+        self.send_header("Content-Type", "application/zip")
+        self.send_header("Content-Length", str(size))
+        self.send_header("Content-Disposition", self._attachment_disposition(filename))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        try:
+            with path.open("rb") as fh:
+                while True:
+                    chunk = fh.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
     def _render_original(self, query: str):
         q = parse_qs(query)
         default_path = _default_builtin_path()
@@ -1008,10 +1178,12 @@ class PlatformServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, addr, handler, store: S.Store, studio: StudioService | None = None):
+    def __init__(self, addr, handler, store: S.Store, studio: StudioService | None = None,
+                 photo_state: PD.PhotoState | None = None):
         super().__init__(addr, handler)
         self.store = store
         self.studio = studio
+        self.photo_state = photo_state or PD.PhotoState()
 
 
 def main(argv=None) -> int:

@@ -313,3 +313,48 @@ export function studioStyleParse(draftId, text) {
     body: JSON.stringify({ draft_id: draftId, text }),
   })
 }
+
+/** 照片接收（相机 Send to Smartphone DLNA 图库） */
+export function photoLibrary() {
+  return apiFetch('/api/photos/library')
+}
+
+export function photoConnect({ host, port }) {
+  return apiFetch('/api/photos/connect', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ host, port }),
+  })
+}
+
+export function photoDisconnect() {
+  return apiFetch('/api/photos/disconnect', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  })
+}
+
+export function photoStartDownload(ids, format = 'jpg') {
+  return apiFetch('/api/photos/download', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ids, format }),
+  })
+}
+
+export function photoDownloadJob(jobId) {
+  return apiFetch(`/api/photos/download/${encodeURIComponent(jobId)}`)
+}
+
+export function photoThumbUrl(photoId) {
+  return `/api/photos/${encodeURIComponent(photoId)}/thumb`
+}
+
+export function photoFileUrl(photoId, format = 'jpg') {
+  return `/api/photos/${encodeURIComponent(photoId)}/download?format=${encodeURIComponent(format)}`
+}
+
+export function photoJobFileUrl(jobId) {
+  return `/api/photos/download/${encodeURIComponent(jobId)}/file`
+}
