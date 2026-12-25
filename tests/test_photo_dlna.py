@@ -53,10 +53,14 @@ class FakeDlnaServer:
     """最小 DLNA MediaServer：PhotoRoot -> Date -> 日期容器 -> 照片条目。"""
 
     def __init__(self, photos: list[dict], *, raw_ready: bool = True,
-                 patched_enum: bool = False):
+                 patched_enum: bool = False, include_thumbs: bool = True,
+                 sm_fails: bool = False):
         self.photos = photos
         self.raw_ready = raw_ready
         self.patched_enum = patched_enum
+        self.include_thumbs = include_thumbs
+        self.sm_fails = sm_fails
+        self.requests: list[str] = []
         self.port = 0
         fake = self
 
@@ -74,6 +78,7 @@ class FakeDlnaServer:
                 self.wfile.write(body)
 
             def do_GET(self):  # noqa: N802
+                fake.requests.append(self.path)
                 path = urlsplit(self.path).path
                 if path == "/dd.xml":
                     body = (
@@ -104,6 +109,8 @@ class FakeDlnaServer:
                 if upper.endswith((".JPG", ".JPEG")):
                     name = Path(path).stem
                     if name.startswith("SM_"):
+                        if fake.sm_fails:
+                            return self._send(404, b"", "image/jpeg")
                         return self._send(200, _thumb_bytes(name[3:], "SM"), "image/jpeg")
                     if name.startswith("TN_"):
                         return self._send(200, _thumb_bytes(name[3:], "TN"), "image/jpeg")
@@ -138,10 +145,13 @@ class FakeDlnaServer:
 
             def _res_url(self, prefix: str, name: str, ext: str, token: str, size: int | None = None):
                 url = f"http://127.0.0.1:{fake.port}/{prefix}_{name}.{ext}?token={token}"
+                pn = {"LRG": "JPEG_LRG", "SM": "JPEG_SM", "TN": "JPEG_TN"}.get(prefix)
+                proto = (f"http-get:*:image/jpeg:DLNA.ORG_PN={pn};DLNA.ORG_CI=1"
+                         if pn and size is None else "http-get:*:image/jpeg:*")
                 if size is None:
-                    return f'<res protocolInfo="http-get:*:image/jpeg:*">{escape(url)}</res>'
+                    return f'<res protocolInfo="{proto}">{escape(url)}</res>'
                 return (
-                    f'<res protocolInfo="http-get:*:image/jpeg:*" size="{size}" '
+                    f'<res protocolInfo="{proto}" size="{size}" '
                     f'resolution="6000x4000">{escape(url)}</res>'
                 )
 
@@ -155,12 +165,13 @@ class FakeDlnaServer:
                     title = f"{name}.ARW"
                 else:
                     jpg = _jpg_bytes(name)
-                    res = (
-                        self._res_url("LRG", name, "JPG", token)
-                        + self._res_url("TN", name, "JPG", token)
-                        + self._res_url("SM", name, "JPG", token)
-                        + self._res_url("ORG", name, "JPG", token, len(jpg))
-                    )
+                    res = self._res_url("LRG", name, "JPG", token)
+                    if fake.include_thumbs:
+                        res += (
+                            self._res_url("SM", name, "JPG", token)
+                            + self._res_url("TN", name, "JPG", token)
+                        )
+                    res += self._res_url("ORG", name, "JPG", token, len(jpg))
                     title = f"{name}.JPG"
                 return (
                     '<item id="' + item_id + '" parentID="' + (photo.get("_cid") or "") +
@@ -346,9 +357,12 @@ class PhotoDlnaTests(unittest.TestCase):
         self.assertNotIn("_jpg_url", latest)
         self.assertEqual(latest["size"], len(_jpg_bytes("DSC00438")))
 
-        # 缩略图走 SM 代理
+        # 缩略图严格走原机 DIDL 提供的 SM 链接（DLNA.ORG_PN=JPEG_SM; DLNA.ORG_CI=1，无 size）
         thumb = self._get_bytes(f"/api/photos/{latest['id']}/thumb")[0]
         self.assertIn(b"SM-THUMB-DSC00438", thumb)
+        reqs = list(fake.requests)
+        self.assertTrue(any(p.startswith("/SM_DSC00438.JPG?token=") for p in reqs))
+        self.assertFalse(any(p.startswith("/ORG_DSC00438.JPG") for p in reqs))
         # 单张 JPG
         body, headers = self._get_bytes(f"/api/photos/{latest['id']}/download?format=jpg")
         self.assertEqual(body, _jpg_bytes("DSC00438"))
@@ -441,6 +455,25 @@ class PhotoDlnaTests(unittest.TestCase):
         self.assertIsNone(res["raw_source"])
         self.assertIn("枚举到 RAW 链接但测试失败", res["raw_message"])
         self.assertTrue(all(not p["has_raw"] for p in res["photos"]))
+
+    def test_thumbnail_falls_back_to_original_tn_link(self):
+        res, fake = self._connect(sm_fails=True)
+        photo = next(p for p in res["photos"] if p["name"] == "DSC00412")
+        thumb = self._get_bytes(f"/api/photos/{photo['id']}/thumb")[0]
+        self.assertIn(b"TN-THUMB-DSC00412", thumb)
+        reqs = list(fake.requests)
+        self.assertTrue(any(p.startswith("/SM_DSC00412.JPG?token=") for p in reqs))
+        self.assertTrue(any(p.startswith("/TN_DSC00412.JPG?token=") for p in reqs))
+        self.assertFalse(any(p.startswith("/ORG_DSC00412.JPG") for p in reqs))
+
+    def test_thumbnail_without_camera_links_does_not_download_org(self):
+        res, fake = self._connect(include_thumbs=False)
+        photo = next(p for p in res["photos"] if p["name"] == "DSC00412")
+        code, data = self._error(f"/api/photos/{photo['id']}/thumb")
+        self.assertEqual(code, 404)
+        self.assertEqual(data["error"], "no_thumbnail")
+        # 严格不使用 ORG 原图兜底或本地生成缩略图
+        self.assertFalse(any(p.startswith("/ORG_DSC00412.JPG") for p in fake.requests))
 
     def test_validation_and_unreachable_errors(self):
         code, data = self._error("/api/photos/connect", {"host": "bad host/", "port": 64321})

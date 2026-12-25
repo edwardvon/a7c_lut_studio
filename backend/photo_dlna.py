@@ -14,7 +14,6 @@ UPnP MediaServer：64321 端口负责设备描述与 ContentDirectory Browse，
 from __future__ import annotations
 
 import hashlib
-import io
 import re
 import threading
 import time
@@ -37,7 +36,7 @@ _DEFAULT_TMP = _PROJECT_ROOT / "tmp" / "photo_downloads"
 _DATE_RE = re.compile(r"(20\d{2}-\d{2}-\d{2})")
 _DATETIME_RE = re.compile(r"(20\d{2}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})")
 _RESOLUTION_RE = re.compile(r"(\d+)\s*[xX×]\s*(\d+)")
-_MAX_THUMB_BYTES = 4 * 1024 * 1024
+_MAX_THUMB_BYTES = 8 * 1024 * 1024
 _MAX_JOBS_KEEP = 2
 
 
@@ -132,8 +131,8 @@ def _open_url(url: str, timeout: float):
     return opener.open(req, timeout=timeout)
 
 
-def _fetch_full_bytes(url: str, *, timeout: float = 90.0, max_bytes: int = 64 * 1024 * 1024) -> bytes:
-    """完整读取到 EOF（供本地生成缩略图用；不可提前关闭连接）。"""
+def _fetch_bytes(url: str, *, max_bytes: int, timeout: float = 20.0) -> bytes:
+    """读取相机提供的完整缩略图资源到 EOF，避免提前断开留下半开连接。"""
     try:
         with _open_url(url, timeout) as resp:
             status = getattr(resp, "status", None) or resp.getcode()
@@ -147,7 +146,7 @@ def _fetch_full_bytes(url: str, *, timeout: float = 90.0, max_bytes: int = 64 * 
                     break
                 total += len(chunk)
                 if total > max_bytes:
-                    raise PhotoError("too_large", "图片超过大小上限")
+                    raise PhotoError("too_large", "缩略图超过大小上限")
                 chunks.append(chunk)
     except urllib.error.HTTPError as exc:
         raise PhotoError("dlna_error", f"相机返回 HTTP {exc.code}") from exc
@@ -158,66 +157,6 @@ def _fetch_full_bytes(url: str, *, timeout: float = 90.0, max_bytes: int = 64 * 
     if not chunks:
         raise PhotoError("dlna_error", "相机返回空内容")
     return b"".join(chunks)
-
-
-def _make_jpeg_thumbnail(data: bytes, max_size: int = 480) -> bytes:
-    """把完整 JPG 缩成小尺寸 JPEG 预览（相机缩略图变体不可用时兜底）。"""
-    try:
-        from PIL import Image, ImageOps
-    except Exception as exc:  # noqa: BLE001
-        raise PhotoError("dlna_error", f"无法生成缩略图（缺少 Pillow）：{exc}") from exc
-    try:
-        with Image.open(io.BytesIO(data)) as im:
-            im = ImageOps.exif_transpose(im)
-            if im.mode != "RGB":
-                im = im.convert("RGB")
-            im.thumbnail((max_size, max_size))
-            out = io.BytesIO()
-            im.save(out, "JPEG", quality=85)
-            return out.getvalue()
-    except Exception as exc:  # noqa: BLE001
-        raise PhotoError("dlna_error", f"无法生成缩略图：{exc}") from exc
-
-
-def _native_thumb_candidates(entries) -> list[str]:
-    """筛出可直接从相机取的原生缩略图 URL。
-
-    相机侧「转换型」资源（protocolInfo 含 DLNA.ORG_CI=1 且未给出 size）在
-    手动调起的 DMS 上会挂起 worker（实测 LRG/SM/TN 均超时，仅 ORG 可用），
-    因此这类资源不直接请求，改由 ORG 原图在本地生成缩略图。
-    """
-    out: list[str] = []
-    for item in entries or []:
-        if isinstance(item, str):
-            out.append(item)
-            continue
-        url = item.get("url") or ""
-        proto = (item.get("protocol") or "").upper()
-        if "DLNA.ORG_CI=1" in proto and not item.get("size"):
-            continue
-        if url and url not in out:
-            out.append(url)
-    return out
-
-
-def _fetch_bytes(url: str, *, max_bytes: int, timeout: float = 15.0) -> bytes:
-    try:
-        with _open_url(url, timeout) as resp:
-            status = getattr(resp, "status", None) or resp.getcode()
-            if status != 200:
-                raise PhotoError("dlna_error", f"相机返回 HTTP {status}")
-            data = resp.read(max_bytes + 1)
-    except urllib.error.HTTPError as exc:
-        raise PhotoError("dlna_error", f"相机返回 HTTP {exc.code}") from exc
-    except PhotoError:
-        raise
-    except OSError as exc:
-        raise PhotoError("dlna_unreachable", f"访问相机失败：{exc}") from exc
-    if not data:
-        raise PhotoError("dlna_error", "相机返回空内容")
-    if len(data) > max_bytes:
-        raise PhotoError("too_large", "缩略图超过大小上限")
-    return data
 
 
 # --------------------------------------------------------------------------
@@ -538,8 +477,7 @@ def build_library(device: dict, items: list[dict], host: str, port: int) -> tupl
         jpg_title = None
         jpg_size = None
         width = height = None
-        thumb_sm: list[dict] = []
-        thumb_tn: list[dict] = []
+        thumbs: list[dict] = []
         arw_direct = None
         arw_size = None
         arw_title = None
@@ -559,10 +497,15 @@ def build_library(device: dict, items: list[dict], host: str, port: int) -> tupl
                 continue
             if not path_upper.endswith((".JPG", ".JPEG", ".MPO")):
                 continue
-            if "/SM_" in path_upper:
-                thumb_sm.append({"url": url, "protocol": res.get("protocol") or "", "size": res.get("size")})
-            if "/TN_" in path_upper:
-                thumb_tn.append({"url": url, "protocol": res.get("protocol") or "", "size": res.get("size")})
+            proto_upper = (res.get("protocol") or "").upper()
+            # 严格使用原机提供的缩略图/小图资源链接，按原机 DIDL 顺序保留，不改写 URL
+            if ("JPEG_TN" in proto_upper or "JPEG_SM" in proto_upper
+                    or "/TN_" in path_upper or "/SM_" in path_upper):
+                thumbs.append({
+                    "url": url,
+                    "protocol": res.get("protocol") or "",
+                    "size": res.get("size"),
+                })
             score = _jpg_score(path_upper)
             if score > jpg_best_score:
                 jpg_best_score = score
@@ -618,10 +561,10 @@ def build_library(device: dict, items: list[dict], host: str, port: int) -> tupl
                 g["size"] = jpg_size
             if width and height:
                 g["width"], g["height"] = width, height
-        if thumb_sm or thumb_tn:
+        if thumbs:
             existing = g["thumb_urls"]
             seen_urls = {x.get("url") if isinstance(x, dict) else x for x in existing}
-            for item in thumb_sm + thumb_tn:
+            for item in thumbs:
                 if item["url"] not in seen_urls:
                     seen_urls.add(item["url"])
                     existing.append(item)
@@ -706,8 +649,6 @@ class PhotoState:
         self._session: dict | None = None
         self._photos: dict[str, dict] = {}
         self._thumb_cache: "OrderedDict[str, bytes]" = OrderedDict()
-        self._thumb_fetch_lock = threading.Lock()
-        self._native_thumbs_ok = True
         self._jobs: dict[str, dict] = {}
         self._jobs_lock = threading.Lock()
         self._cleanup_stale()
@@ -752,7 +693,6 @@ class PhotoState:
             self._session = payload
             self._photos = {p["id"]: p for p in photos}
             self._thumb_cache.clear()
-            self._native_thumbs_ok = True
         return self.library_payload()
 
     def library_payload(self) -> dict:
@@ -771,7 +711,6 @@ class PhotoState:
             self._session = None
             self._photos = {}
             self._thumb_cache.clear()
-            self._native_thumbs_ok = True
         return {"connected": False}
 
     def _photo_or_error(self, photo_id: str) -> dict:
@@ -781,7 +720,7 @@ class PhotoState:
             raise PhotoError("not_found", "照片不存在或图库已刷新，请重新连接相机")
         return photo
 
-    # ---- 缩略图 ----
+    # ---- 缩略图（严格使用原机 DIDL 提供的 SM/TN 资源链接） ----
     def thumb_bytes(self, photo_id: str) -> bytes:
         with self._lock:
             photo = self._photos.get(photo_id)
@@ -791,39 +730,25 @@ class PhotoState:
             if cached is not None:
                 self._thumb_cache.move_to_end(photo_id)
                 return cached
-            urls = list(photo.get("_thumb_urls") or [])
-        jpg_url = photo.get("_jpg_url")
-        native = _native_thumb_candidates(urls) if self._native_thumbs_ok else []
+            entries = list(photo.get("_thumb_urls") or [])
+        urls: list[str] = []
+        for entry in entries:
+            url = entry.get("url") if isinstance(entry, dict) else entry
+            if url and url not in urls:
+                urls.append(url)
+        if not urls:
+            raise PhotoError("no_thumbnail", "该照片没有原机提供的缩略图链接")
         last_error = None
-        if native:
-            all_failed = True
-            for url in native:
-                try:
-                    data = _fetch_bytes(url, max_bytes=_MAX_THUMB_BYTES, timeout=15.0)
-                except PhotoError as exc:
-                    last_error = exc
-                    continue
-                all_failed = False
-                self._cache_thumb(photo_id, data)
-                return data
-            if all_failed:
-                # 原生缩略图不可用：本会话后续都改走 ORG 兜底，避免继续挂相机 worker
-                self._native_thumbs_ok = False
-        if not jpg_url:
-            if last_error is not None:
-                raise PhotoError("dlna_error", last_error.message)
-            raise PhotoError("no_thumbnail", "该照片没有可用的缩略图")
-        # 兜底：完整读取 ORG 原图，在本地缩放成预览（串行下载，避免并发拖垮相机）
-        with self._thumb_fetch_lock:
-            with self._lock:
-                cached = self._thumb_cache.get(photo_id)
-                if cached is not None:
-                    self._thumb_cache.move_to_end(photo_id)
-                    return cached
-            jpg = _fetch_full_bytes(jpg_url, timeout=90.0)
-            data = _make_jpeg_thumbnail(jpg)
+        for url in urls:
+            try:
+                data = _fetch_bytes(url, max_bytes=_MAX_THUMB_BYTES, timeout=20.0)
+            except PhotoError as exc:
+                last_error = exc
+                continue
             self._cache_thumb(photo_id, data)
             return data
+        message = last_error.message if last_error is not None else "不可用"
+        raise PhotoError("dlna_error", f"原机缩略图链接读取失败：{message}")
 
     def _cache_thumb(self, photo_id: str, data: bytes) -> None:
         with self._lock:
